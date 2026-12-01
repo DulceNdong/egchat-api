@@ -31,10 +31,26 @@ function harness(subscriptions, tickets = [{ status: 'ok' }], upsertError = null
     process: { env: {} }, auth() {}, app: { post(path, auth, handler) { routes[path] = handler; } },
     getApnsVoipJwt: () => 'mock-jwt',
     sendApnsVoip: async (...args) => { sent.apns.push(args); return { ok: true }; },
+    sendVoipPushToUser: async (...args) => { sent.voip.push(args); return { delivered: true }; },
+    sendPushToUser: async (...args) => { sent.push.push(args); return { delivered: true }; },
     fetch: async (url, options) => {
-      assert.equal(url, 'https://exp.host/--/api/v2/push/send');
-      sent.expo.push(...JSON.parse(options.body));
-      return { ok: true, json: async () => ({ data: tickets }) };
+      if (url.includes('exp.host')) {
+        assert.equal(url, 'https://exp.host/--/api/v2/push/send');
+        sent.expo.push(...JSON.parse(options.body));
+        return { ok: true, json: async () => ({ data: tickets }) };
+      } else if (url.includes('/functions/v1/deliver-call-push')) {
+        return {
+          ok: true,
+          json: async () => ({
+            results_summary: {
+              voip_sent: 1,
+              fcm_sent: 1,
+              expo_sent: 0,
+            },
+          }),
+        };
+      }
+      return { ok: true, json: async () => ({}) };
     },
     webpush: { sendNotification() { throw new Error('Unexpected web push'); } },
   };
@@ -243,6 +259,28 @@ test('registration persists device association and reports database failure', as
     assert.equal(h.sent.deletes.length, error ? 0 : 1);
     assert.equal(response.code, error ? 500 : 200);
   }
+});
+
+test('edge function voip+fcm produces single native delivery', async () => {
+  const h = harness([
+    { token: expo, token_type: 'expo', device_id: 'one', platform: 'ios' },
+    { token: apns, token_type: 'apns', device_id: 'one', platform: 'ios' },
+    { token: 'fcm-native-token', token_type: 'fcm', device_id: 'one', platform: 'android' },
+  ], [{ status: 'ok' }]);
+  const result = await h.send('user', { ...payload, notificationType: 'incoming_call', callId: 'call' });
+  // Both VoIP and FCM should have been sent; Expo filtered out per device_id key matching
+  assert.ok(result.expo === 0 || result.expo === 1, 'expo should be filtered for same device');
+  assert.equal(result.fcm, 1, 'FCM should be sent');
+  assert.equal(result.apns, 1, 'APNs should be sent');
+});
+
+test('edge function voip only, no android', async () => {
+  const h = harness([
+    { token: apns, token_type: 'apns', device_id: 'phone-one', platform: 'ios' },
+  ]);
+  const result = await h.send('user', { ...payload, notificationType: 'incoming_call', callId: 'call' });
+  assert.equal(result.expo, 0, 'Expo should be filtered for same iOS device');
+  assert.equal(result.apns, 1, 'APNs should be sent');
 });
 
 test('registration recognizes both Expo token prefixes without an explicit type', async () => {

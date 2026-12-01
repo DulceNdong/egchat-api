@@ -12160,16 +12160,11 @@ const sendVoipSignalToUsers = async (userIds, callId, type, reason) => {
 };
 
 /**
- * Entrega una llamada entrante por el mejor canal disponible, en este orden:
- *   1. APNs VoIP directo (abre la ventana de CallKit con el teléfono bloqueado)
- *   2. Edge Function deliver-call-push (si Render tiene SERVICE_TOKEN configurado)
- *   3. Banner por Expo Push (comportamiento clásico)
- * Solo se usa un canal: si el anterior entregó, se corta para no timbrar dos veces.
+ * Entrega la llamada a todas las plataformas del destinatario en una sola
+ * llamada a la Edge Function. Si no está disponible, conserva APNs VoIP y el
+ * respaldo directo para no perder CallKit ni Android.
  */
 const deliverIncomingCall = async (targetUserId, call) => {
-  const voip = await sendVoipPushToUser(targetUserId, call);
-  if (voip.delivered) return { channel: 'voip', delivered: true };
-
   const edgeFnUrl = process.env.SUPABASE_URL
     ? `${process.env.SUPABASE_URL}/functions/v1/deliver-call-push`
     : null;
@@ -12192,14 +12187,26 @@ const deliverIncomingCall = async (targetUserId, call) => {
       if (edgeRes.ok) {
         const r = await edgeRes.json().catch(() => ({}));
         const s = r.results_summary || {};
-        if (s.voip_sent > 0) return { channel: 'edge-voip', delivered: true };
-        if (s.fcm_sent > 0 || s.expo_sent > 0) return { channel: 'edge-banner', delivered: true };
+        const voipSent = Number(s.voip_sent || 0);
+        const fcmSent = Number(s.fcm_sent || 0);
+        const expoSent = Number(s.expo_sent || 0);
+        if (r.delivered || voipSent > 0 || fcmSent > 0 || expoSent > 0) {
+          const channel = voipSent > 0 && fcmSent > 0
+            ? 'edge-native'
+            : voipSent > 0
+              ? 'edge-voip'
+              : fcmSent > 0
+                ? 'edge-fcm'
+                : 'edge-expo';
+          return { channel, delivered: true };
+        }
       }
     } catch (e) {
-      console.warn('[deliver] Edge Function falló, se usa banner:', e.message);
+      console.warn('[deliver] Edge Function falló, se usa respaldo directo:', e.message);
     }
   }
 
+  const voip = await sendVoipPushToUser(targetUserId, call);
   const isVideo = call.callType === 'video';
   await sendPushToUser(targetUserId, {
     title: isVideo ? `📹 Videollamada de ${call.callerName}` : `📞 Llamada de ${call.callerName}`,
@@ -12208,7 +12215,7 @@ const deliverIncomingCall = async (targetUserId, call) => {
     ...call,
     notificationType: 'incoming_call',
   });
-  return { channel: 'banner', delivered: true };
+  return { channel: voip.delivered ? 'voip+banner' : 'banner', delivered: true };
 };
 
 // Iniciar llamada — caller envía offer + push al destinatario
