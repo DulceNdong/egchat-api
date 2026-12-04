@@ -143,7 +143,7 @@ const corsOptions = {
     return callback(new Error('CORS policy: origin not allowed'));
   },
   credentials: true,
-  allowedHeaders: ['Content-Type', 'Authorization', 'Cache-Control', 'X-Auth-Token'],
+  allowedHeaders: ['Content-Type', 'Authorization', 'Cache-Control', 'X-Auth-Token', 'x-admin-key'],
   methods: ['GET', 'POST', 'PUT', 'DELETE', 'OPTIONS'],
 };
 
