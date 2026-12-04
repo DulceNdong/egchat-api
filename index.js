@@ -10498,6 +10498,61 @@ app.post('/api/chats/:chatId/report', auth, async (req, res) => {
   }
 });
 
+// Reportar un usuario directamente (desde su perfil, sin chatId)
+app.post('/api/users/:userId/report', auth, async (req, res) => {
+  try {
+    const { userId } = req.params;
+    const { reason, details = '' } = req.body || {};
+    const allowed = new Set(['spam', 'inappropriate', 'scam', 'harassment', 'other', 'comportamiento_inapropiado']);
+    if (!allowed.has(reason)) return res.status(400).json({ message: 'Motivo de denuncia no valido.' });
+    if (!userId || userId === req.user.id) return res.status(400).json({ message: 'Usuario no valido.' });
+    const { data, error } = await supabase.from('chat_reports').insert({
+      chat_id: null,
+      reporter_id: req.user.id,
+      reported_user_id: userId,
+      reason,
+      details: String(details).slice(0, 1000),
+      status: 'open',
+    }).select('id, reason, reported_user_id').single();
+    if (error) throw error;
+    console.warn('[REPORT] id=%s reason=%s reported_user_id=%s', data?.id, data?.reason, data?.reported_user_id);
+    res.status(201).json({ ok: true });
+  } catch (e) { console.error('Create user report error:', e.message); res.status(500).json({ message: 'No se pudo enviar la denuncia.' }); }
+});
+
+// Panel de admin — listado y moderacion de reportes (Apple Guideline 1.2)
+app.get('/api/admin/reports', async (req, res) => {
+  const key = req.headers['x-admin-key'] || req.query.key;
+  if (!isAdminKeyValid(key)) return res.status(403).json({ message: 'Acceso no autorizado.' });
+  try {
+    const { data, error } = await supabase
+      .from('chat_reports')
+      .select('id, status, reason, details, reporter_id, reported_user_id, chat_id, created_at')
+      .order('created_at', { ascending: false });
+    if (error) throw error;
+    res.json(data || []);
+  } catch (e) { console.error('Admin reports list error:', e.message); res.status(500).json({ message: 'No se pudieron cargar los reportes.' }); }
+});
+
+app.patch('/api/admin/reports/:reportId', async (req, res) => {
+  const key = req.headers['x-admin-key'] || req.body?.adminKey;
+  if (!isAdminKeyValid(key)) return res.status(403).json({ message: 'Acceso no autorizado.' });
+  const { reportId } = req.params;
+  const { status } = req.body || {};
+  const allowedStatuses = ['reviewing', 'resolved', 'dismissed'];
+  if (!allowedStatuses.includes(status)) return res.status(400).json({ message: `Estado no valido. Valores permitidos: ${allowedStatuses.join(', ')}.` });
+  try {
+    const { data, error } = await supabase
+      .from('chat_reports')
+      .update({ status })
+      .eq('id', reportId)
+      .select('id, status')
+      .single();
+    if (error) throw error;
+    res.json({ ok: true, report: data });
+  } catch (e) { console.error('Admin patch report error:', e.message); res.status(500).json({ message: 'No se pudo actualizar el reporte.' }); }
+});
+
 // ════════════════════════════════════════════════════════════════════
 // MENSAJES: reacciones, acuses de lectura, busqueda y edicion
 // ════════════════════════════════════════════════════════════════════
