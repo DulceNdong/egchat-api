@@ -10466,7 +10466,7 @@ app.post('/api/chats/:chatId/report', auth, async (req, res) => {
       .eq('id', chatId)
       .maybeSingle();
     if (!chat) return res.status(404).json({ message: 'Chat no encontrado' });
-    if (chat.type !== 'group') return res.status(400).json({ message: 'Solo se pueden reportar grupos' });
+
 
     const mia = await participacionEnChat(chatId, req.user.id);
     const soyCreador = !!chat.created_by && String(chat.created_by) === String(req.user.id);
