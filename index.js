@@ -15309,4 +15309,358 @@ if (supabase) {
   }, 5 * 60 * 1000).unref();
 }
 
+// ══════════════════════════════════════════════════════════════════
+// Dashboard KYC — /api/v1/admin/kyc
+// ══════════════════════════════════════════════════════════════════
+
+// ── GET /api/v1/admin/kyc/pending — lista paginada ───────────────
+app.get('/api/v1/admin/kyc/pending', requireAdmin, async (req, res) => {
+  try {
+    if (!supabase) return res.json({ applications: [], total: 0, page: 1, totalPages: 0 });
+
+    const page      = Math.max(1, parseInt(req.query.page)  || 1);
+    const limit     = Math.min(100, Math.max(1, parseInt(req.query.limit) || 20));
+    const statusQ   = req.query.status;
+    const riskQ     = req.query.risk;
+
+    const defaultStatuses = ['submitted', 'PENDING_REVIEW', 'under_review', 'MANUAL_REVIEW'];
+    const statuses = (statusQ && statusQ !== 'all') ? [statusQ] : defaultStatuses;
+
+    let query = supabase
+      .from('kyc_verifications')
+      .select(`id, session_id, status, risk_level, risk_score, bank_decision,
+               submitted_at, reviewed_at, created_at,
+               full_name, nationality, doc_type, doc_number,
+               rejection_reason, reviewer_notes,
+               users:user_id (id, phone, full_name, avatar_url)`,
+              { count: 'exact' })
+      .in('status', statuses)
+      .order('submitted_at', { ascending: true, nullsFirst: false })
+      .range((page - 1) * limit, page * limit - 1);
+
+    if (riskQ && riskQ !== 'all') query = query.eq('risk_level', riskQ);
+
+    const { data, count, error } = await query;
+    if (error) throw error;
+
+    const applications = (data || []).map((a) => ({
+      id:            a.id,
+      session_id:    a.session_id,
+      status:        a.status,
+      risk_level:    a.risk_level || 'low',
+      risk_score:    a.risk_score || 0,
+      bank_decision: a.bank_decision,
+      submitted_at:  a.submitted_at,
+      reviewed_at:   a.reviewed_at,
+      created_at:    a.created_at,
+      full_name:     a.full_name,
+      nationality:   a.nationality,
+      doc_type:      a.doc_type,
+      doc_number:    a.doc_number,
+      user:          a.users || null,
+    }));
+
+    res.json({
+      applications,
+      total:      count || 0,
+      page,
+      totalPages: Math.ceil((count || 0) / limit),
+    });
+  } catch (e) {
+    console.error('[v1/admin/kyc/pending]', e.message);
+    res.status(500).json({ error: 'SERVER_ERROR', message: e.message });
+  }
+});
+
+// ── GET /api/v1/admin/kyc/:id — detalle completo ─────────────────
+app.get('/api/v1/admin/kyc/:id', requireAdmin, async (req, res) => {
+  try {
+    if (!supabase) return res.status(503).json({ error: 'DB_UNAVAILABLE' });
+
+    const { id } = req.params;
+
+    // Buscar por user_id primero; si no hay fila, buscar por id de verificación
+    let { data, error } = await supabase
+      .from('kyc_verifications')
+      .select(`*, users:user_id (id, phone, full_name, avatar_url, role, is_suspended)`)
+      .eq('user_id', id)
+      .maybeSingle();
+
+    if (error) throw error;
+
+    if (!data) {
+      const result = await supabase
+        .from('kyc_verifications')
+        .select(`*, users:user_id (id, phone, full_name, avatar_url, role, is_suspended)`)
+        .eq('id', id)
+        .maybeSingle();
+      if (result.error) throw result.error;
+      data = result.data;
+    }
+
+    if (!data) return res.status(404).json({ error: 'NOT_FOUND', message: 'KYC no encontrado' });
+
+    res.json(data);
+  } catch (e) {
+    console.error('[v1/admin/kyc/:id]', e.message);
+    res.status(500).json({ error: 'SERVER_ERROR', message: e.message });
+  }
+});
+
+// ── GET /api/v1/admin/kyc/:id/audit — historial de acciones ──────
+app.get('/api/v1/admin/kyc/:id/audit', requireAdmin, async (req, res) => {
+  try {
+    if (!supabase) return res.json([]);
+
+    const { id } = req.params;
+
+    // Intentar tabla de auditoría; si no existe, devolver array vacío
+    const { data, error } = await supabase
+      .from('kyc_audit_log')
+      .select('*')
+      .or(`kyc_id.eq.${id},user_id.eq.${id}`)
+      .order('created_at', { ascending: false })
+      .limit(100);
+
+    if (error) {
+      // Tabla inexistente u otro error no crítico — devolver vacío
+      return res.json([]);
+    }
+
+    res.json(data || []);
+  } catch (e) {
+    console.error('[v1/admin/kyc/:id/audit]', e.message);
+    res.json([]);
+  }
+});
+
+// ── POST /api/v1/admin/kyc/:id/approve — aprobar ─────────────────
+app.post('/api/v1/admin/kyc/:id/approve', requireAdmin, async (req, res) => {
+  try {
+    const { id } = req.params;
+    const { notes } = req.body || {};
+
+    if (!supabase) return res.json({ success: true, message: 'KYC aprobado (modo local)' });
+
+    // Buscar por user_id primero, luego por id de verificación
+    let kyc = null;
+    const byUser = await supabase.from('kyc_verifications').select('id').eq('user_id', id).maybeSingle();
+    if (!byUser.error && byUser.data) {
+      kyc = byUser.data;
+    } else {
+      const byId = await supabase.from('kyc_verifications').select('id').eq('id', id).maybeSingle();
+      if (!byId.error && byId.data) kyc = byId.data;
+    }
+
+    if (!kyc) return res.status(404).json({ error: 'NOT_FOUND', message: 'KYC no encontrado' });
+
+    const now = new Date().toISOString();
+    const { error } = await supabase
+      .from('kyc_verifications')
+      .update({
+        status:         'approved',
+        reviewer_notes: notes || null,
+        reviewer_id:    req.admin.id,
+        reviewed_at:    now,
+        updated_at:     now,
+      })
+      .eq('id', kyc.id);
+
+    if (error) throw error;
+
+    res.json({ success: true, message: 'KYC aprobado' });
+  } catch (e) {
+    console.error('[v1/admin/kyc/:id/approve]', e.message);
+    res.status(500).json({ error: 'SERVER_ERROR', message: e.message });
+  }
+});
+
+// ── POST /api/v1/admin/kyc/:id/reject — rechazar ─────────────────
+app.post('/api/v1/admin/kyc/:id/reject', requireAdmin, async (req, res) => {
+  try {
+    const { id } = req.params;
+    const { reason, notes } = req.body || {};
+
+    if (!reason?.trim())
+      return res.status(400).json({ error: 'MISSING_REASON', message: 'reason requerido para rechazar' });
+
+    if (!supabase) return res.json({ success: true, message: 'KYC rechazado (modo local)' });
+
+    let kyc = null;
+    const byUser = await supabase.from('kyc_verifications').select('id').eq('user_id', id).maybeSingle();
+    if (!byUser.error && byUser.data) {
+      kyc = byUser.data;
+    } else {
+      const byId = await supabase.from('kyc_verifications').select('id').eq('id', id).maybeSingle();
+      if (!byId.error && byId.data) kyc = byId.data;
+    }
+
+    if (!kyc) return res.status(404).json({ error: 'NOT_FOUND', message: 'KYC no encontrado' });
+
+    const now = new Date().toISOString();
+    const { error } = await supabase
+      .from('kyc_verifications')
+      .update({
+        status:           'rejected',
+        rejection_reason: reason.trim(),
+        reviewer_notes:   notes || null,
+        reviewer_id:      req.admin.id,
+        reviewed_at:      now,
+        updated_at:       now,
+      })
+      .eq('id', kyc.id);
+
+    if (error) throw error;
+
+    res.json({ success: true, message: 'KYC rechazado' });
+  } catch (e) {
+    console.error('[v1/admin/kyc/:id/reject]', e.message);
+    res.status(500).json({ error: 'SERVER_ERROR', message: e.message });
+  }
+});
+
+// ── POST /api/v1/admin/kyc/:id/request-info ──────────────────────
+app.post('/api/v1/admin/kyc/:id/request-info', requireAdmin, async (req, res) => {
+  try {
+    const { id } = req.params;
+    const { message, info_requested, deadline_days } = req.body || {};
+
+    if (!supabase) return res.json({ success: true, message: 'Información solicitada (modo local)' });
+
+    let kyc = null;
+    const byUser = await supabase.from('kyc_verifications').select('id').eq('user_id', id).maybeSingle();
+    if (!byUser.error && byUser.data) {
+      kyc = byUser.data;
+    } else {
+      const byId = await supabase.from('kyc_verifications').select('id').eq('id', id).maybeSingle();
+      if (!byId.error && byId.data) kyc = byId.data;
+    }
+
+    if (!kyc) return res.status(404).json({ error: 'NOT_FOUND', message: 'KYC no encontrado' });
+
+    const now = new Date().toISOString();
+    const noteText = [
+      message ? `Mensaje: ${message}` : null,
+      info_requested ? `Información requerida: ${info_requested}` : null,
+      deadline_days  ? `Plazo: ${deadline_days} días` : null,
+    ].filter(Boolean).join(' | ');
+
+    const { error } = await supabase
+      .from('kyc_verifications')
+      .update({
+        status:         'pending',
+        reviewer_notes: noteText || null,
+        reviewer_id:    req.admin.id,
+        reviewed_at:    now,
+        updated_at:     now,
+      })
+      .eq('id', kyc.id);
+
+    if (error) throw error;
+
+    res.json({ success: true, message: 'Información solicitada' });
+  } catch (e) {
+    console.error('[v1/admin/kyc/:id/request-info]', e.message);
+    res.status(500).json({ error: 'SERVER_ERROR', message: e.message });
+  }
+});
+
+// ── POST /api/v1/admin/kyc/:id/block — bloquear usuario ──────────
+app.post('/api/v1/admin/kyc/:id/block', requireAdmin, async (req, res) => {
+  try {
+    const { id } = req.params;
+    const { reason, notify_user } = req.body || {};
+
+    if (!supabase) return res.json({ success: true, message: 'Usuario bloqueado (modo local)' });
+
+    // Resolver user_id: puede venir como user_id directamente o como kyc id
+    let userId = id;
+    const uuidPattern = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+    // Intentar encontrar el user_id desde kyc si id no corresponde a un usuario
+    const kycRow = await supabase
+      .from('kyc_verifications')
+      .select('user_id')
+      .eq('id', id)
+      .maybeSingle();
+    if (!kycRow.error && kycRow.data) {
+      userId = kycRow.data.user_id;
+    }
+
+    if (!uuidPattern.test(userId))
+      return res.status(400).json({ error: 'INVALID_ID', message: 'ID de usuario no válido' });
+
+    const now = new Date().toISOString();
+    const { error } = await supabase
+      .from('users')
+      .update({
+        is_suspended:            true,
+        suspended_at:            now,
+        suspension_reason:       reason || 'Bloqueado por revisión KYC/AML',
+        suspension_requirements: null,
+      })
+      .eq('id', userId);
+
+    if (error) throw error;
+
+    if (notify_user) {
+      emitToUser(userId, {
+        type:    'account_suspended',
+        reason:  reason || 'Bloqueado por revisión KYC/AML',
+        support_email: 'soporte@egchat.gq',
+      });
+    }
+
+    res.json({ success: true, message: 'Usuario bloqueado' });
+  } catch (e) {
+    console.error('[v1/admin/kyc/:id/block]', e.message);
+    res.status(500).json({ error: 'SERVER_ERROR', message: e.message });
+  }
+});
+
+// ── GET /api/v1/kyc/docs/:id/signed-url — URL firmada ────────────
+app.get('/api/v1/kyc/docs/:id/signed-url', requireAdmin, async (req, res) => {
+  try {
+    const { id } = req.params;
+    const docType = req.query.doc_type || '';
+
+    if (!supabase) return res.json({ url: null });
+
+    // Intentar obtener la URL del documento desde kyc_verifications
+    const { data: kyc } = await supabase
+      .from('kyc_verifications')
+      .select('doc_front_url, doc_back_url, selfie_url, user_id')
+      .or(`id.eq.${id},user_id.eq.${id}`)
+      .maybeSingle();
+
+    let storagePath = null;
+    if (kyc) {
+      if (docType === 'back')   storagePath = kyc.doc_back_url;
+      else if (docType === 'selfie') storagePath = kyc.selfie_url;
+      else                      storagePath = kyc.doc_front_url;
+    }
+
+    if (!storagePath) return res.json({ url: null });
+
+    // Si ya es una URL firmada o pública completa, devolverla directamente
+    if (storagePath.startsWith('http')) return res.json({ url: storagePath });
+
+    // Generar URL firmada desde el bucket kyc-docs
+    const { data: signed, error: signError } = await supabase.storage
+      .from('kyc-docs')
+      .createSignedUrl(storagePath, 300); // 5 minutos
+
+    if (signError || !signed?.signedUrl) return res.json({ url: null });
+
+    res.json({ url: signed.signedUrl });
+  } catch (e) {
+    console.error('[v1/kyc/docs/:id/signed-url]', e.message);
+    res.json({ url: null });
+  }
+});
+
+// ══════════════════════════════════════════════════════════════════
+// FIN Dashboard KYC v1
+// ══════════════════════════════════════════════════════════════════
+
 module.exports = app;
