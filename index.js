@@ -275,6 +275,45 @@ const parseBearerToken = (header) => {
   return match ? match[1].trim() : '';
 };
 
+// Rutas exentas de la verificación de suspensión
+const SUSPENSION_EXEMPT_PREFIXES = [
+  '/api/auth/login',
+  '/api/auth/register',
+  '/api/auth/send-verification',
+  '/api/auth/verify-code',
+  '/api/auth/reset-password',
+  '/health',
+  '/api/admin/',
+  '/api/legal/',
+];
+const isSuspensionExempt = (path) =>
+  SUSPENSION_EXEMPT_PREFIXES.some((p) => path.startsWith(p));
+
+const checkSuspendedUser = async (req, res, next) => {
+  if (isSuspensionExempt(req.path) || isLocalUserId(req.user && req.user.id)) {
+    return next();
+  }
+  try {
+    const { data: dbUser } = await supabase
+      .from('users')
+      .select('is_suspended, suspension_reason, suspension_requirements')
+      .eq('id', req.user.id)
+      .maybeSingle();
+    if (dbUser && dbUser.is_suspended === true) {
+      return res.status(403).json({
+        code: 'ACCOUNT_SUSPENDED',
+        message: 'Tu cuenta ha sido inhabilitada.',
+        reason: dbUser.suspension_reason || null,
+        requirements: dbUser.suspension_requirements || [],
+        support_email: 'soporte@egchat.gq',
+      });
+    }
+  } catch {
+    // Si la consulta falla (ej. columna aún no existe), dejar pasar
+  }
+  return next();
+};
+
 const auth = (req, res, next) => {
   // Intentar obtener token de múltiples fuentes
   const authHeader = parseBearerToken(req.headers.authorization);
@@ -284,10 +323,10 @@ const auth = (req, res, next) => {
   if (!token) return res.status(401).json({ message: 'Token requerido' });
   try {
     req.user = verifyToken(token);
-    next();
   } catch {
-    res.status(401).json({ message: 'Token inválido o expirado' });
+    return res.status(401).json({ message: 'Token inválido o expirado' });
   }
+  return checkSuspendedUser(req, res, next);
 };
 
 const authFromQuery = (req, res, next) => {
@@ -299,10 +338,10 @@ const authFromQuery = (req, res, next) => {
   if (!token) return res.status(401).json({ message: 'Token requerido' });
   try {
     req.user = verifyToken(token);
-    next();
   } catch {
-    res.status(401).json({ message: 'Token inválido o expirado' });
+    return res.status(401).json({ message: 'Token inválido o expirado' });
   }
+  return checkSuspendedUser(req, res, next);
 };
 
 // Solo tokens emitidos por /auth/admin/login (type: 'admin').
@@ -10618,13 +10657,60 @@ app.get('/api/admin/users/:userId', async (req, res) => {
   try {
     const { data, error } = await supabase
       .from('users')
-      .select('id, full_name, phone, avatar_url, role, online_status')
+      .select('id, full_name, phone, avatar_url, role, online_status, is_suspended, suspension_reason, suspension_requirements, suspended_at, created_at')
       .eq('id', userId)
       .maybeSingle();
     if (error) throw error;
     if (!data) return res.status(404).json({ message: 'Usuario no encontrado.' });
     res.json(data);
   } catch (e) { console.error('Admin user lookup error:', e.message); res.status(500).json({ message: 'No se pudo cargar el usuario.' }); }
+});
+
+// PATCH /api/admin/users/:userId/status — Suspender o reactivar una cuenta
+app.patch('/api/admin/users/:userId/status', async (req, res) => {
+  const key = req.headers['x-admin-key'] || req.body?.adminKey;
+  if (!isAdminKeyValid(key)) return res.status(403).json({ message: 'Acceso no autorizado.' });
+  try {
+    const { userId } = req.params;
+    const { action, reason, requirements } = req.body || {};
+    if (!action || !['suspend', 'unsuspend'].includes(action)) {
+      return res.status(400).json({ error: 'action must be suspend or unsuspend' });
+    }
+    let updateData;
+    if (action === 'suspend') {
+      updateData = {
+        is_suspended: true,
+        suspended_at: new Date().toISOString(),
+        suspension_reason: reason || 'Incumplimiento de las normas de la comunidad.',
+        suspension_requirements: requirements ? requirements : null,
+      };
+    } else {
+      updateData = {
+        is_suspended: false,
+        suspended_at: null,
+        suspension_reason: null,
+        suspension_requirements: null,
+      };
+    }
+    const { error } = await supabase
+      .from('users')
+      .update(updateData)
+      .eq('id', userId);
+    if (error) return res.status(500).json({ error: error.message });
+    // Notificar al usuario por SSE si está conectado
+    if (action === 'suspend') {
+      emitToUser(userId, {
+        type: 'account_suspended',
+        reason: reason || 'Incumplimiento de las normas de la comunidad.',
+        requirements: requirements || [],
+        support_email: 'soporte@egchat.gq',
+      });
+    }
+    return res.json({ ok: true, action, userId });
+  } catch (err) {
+    console.error('[admin/users/:userId/status PATCH]', err.message);
+    return res.status(500).json({ error: err.message });
+  }
 });
 
 // Panel admin — feedback/comentarios de usuarios
