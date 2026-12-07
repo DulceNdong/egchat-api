@@ -144,7 +144,7 @@ const corsOptions = {
   },
   credentials: true,
   allowedHeaders: ['Content-Type', 'Authorization', 'Cache-Control', 'X-Auth-Token', 'x-admin-key'],
-  methods: ['GET', 'POST', 'PUT', 'DELETE', 'OPTIONS'],
+  methods: ['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'OPTIONS'],
 };
 
 app.use(cors(corsOptions));
@@ -10533,6 +10533,23 @@ app.get('/api/admin/reports', async (req, res) => {
     if (error) throw error;
     res.json(data || []);
   } catch (e) { console.error('Admin reports list error:', e.message); res.status(500).json({ message: 'No se pudieron cargar los reportes.' }); }
+});
+
+// Panel de admin — datos de un usuario (para el panel de soporte)
+app.get('/api/admin/users/:userId', async (req, res) => {
+  const key = req.headers['x-admin-key'] || req.query.key;
+  if (!isAdminKeyValid(key)) return res.status(403).json({ message: 'Acceso no autorizado.' });
+  const { userId } = req.params;
+  try {
+    const { data, error } = await supabase
+      .from('users')
+      .select('id, full_name, phone, avatar_url, role, online_status')
+      .eq('id', userId)
+      .maybeSingle();
+    if (error) throw error;
+    if (!data) return res.status(404).json({ message: 'Usuario no encontrado.' });
+    res.json(data);
+  } catch (e) { console.error('Admin user lookup error:', e.message); res.status(500).json({ message: 'No se pudo cargar el usuario.' }); }
 });
 
 app.patch('/api/admin/reports/:reportId', async (req, res) => {
