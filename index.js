@@ -3103,6 +3103,74 @@ app.post('/api/contacts', auth, async (req, res) => {
   }
 });
 
+// Bloquear por userId (lo llama blockAPI.block desde el chat y ContactProfileModal)
+app.post('/api/users/block', auth, async (req, res) => {
+  try {
+    const blockedUserId = req.body?.blocked_user_id;
+    if (!blockedUserId || blockedUserId === req.user.id)
+      return res.status(400).json({ message: 'Usuario no valido.' });
+    // Actualiza la fila de contactos si existe; si no, inserta una nueva
+    const { data: existing } = await supabase
+      .from('contacts')
+      .select('id')
+      .eq('user_id', req.user.id)
+      .eq('contact_user_id', blockedUserId)
+      .maybeSingle();
+    if (existing) {
+      const { error } = await supabase.from('contacts').update({ is_blocked: true }).eq('id', existing.id);
+      if (error) throw error;
+    } else {
+      const { data: usr } = await supabase.from('users').select('phone, full_name').eq('id', blockedUserId).maybeSingle();
+      const { error } = await supabase.from('contacts').insert({
+        user_id: req.user.id,
+        contact_user_id: blockedUserId,
+        phone: usr?.phone || '',
+        name: usr?.full_name || '',
+        is_blocked: true,
+      });
+      if (error) throw error;
+    }
+    res.json({ ok: true, message: 'Usuario bloqueado.' });
+  } catch (e) {
+    console.error('Block user error:', e);
+    res.status(500).json({ message: e.message });
+  }
+});
+
+// Desbloquear por userId
+app.delete('/api/users/block/:userId', auth, async (req, res) => {
+  try {
+    const { userId } = req.params;
+    const { error } = await supabase
+      .from('contacts')
+      .update({ is_blocked: false })
+      .eq('user_id', req.user.id)
+      .eq('contact_user_id', userId);
+    if (error) throw error;
+    res.json({ ok: true, message: 'Usuario desbloqueado.' });
+  } catch (e) {
+    console.error('Unblock user error:', e);
+    res.status(500).json({ message: e.message });
+  }
+});
+
+// Listar bloqueados por userId (lo pide blockAPI.list)
+app.get('/api/users/blocked', auth, async (req, res) => {
+  try {
+    const { data, error } = await supabase
+      .from('contacts')
+      .select('contact_user_id, phone, name, created_at')
+      .eq('user_id', req.user.id)
+      .eq('is_blocked', true)
+      .order('created_at', { ascending: false });
+    if (error) throw error;
+    res.json((data || []).map(c => ({ blocked_user_id: c.contact_user_id, phone: c.phone, name: c.name })));
+  } catch (e) {
+    console.error('List blocked error:', e);
+    res.status(500).json({ message: e.message });
+  }
+});
+
 // Bloquear contacto
 app.post('/api/contacts/:contactId/block', auth, async (req, res) => {
   try {
