@@ -10451,11 +10451,12 @@ app.patch('/api/chats/:chatId/ephemeral', auth, async (req, res) => {
 
 // Reportar un grupo: queda para revision del equipo y no avisa al grupo.
 // Una fila por persona y chat; un segundo reporte actualiza el motivo.
-const MOTIVOS_REPORTE = ['spam', 'inappropriate', 'scam', 'other'];
-app.post('/api/chats/:chatId/report', auth, async (req, res) => {
+const MOTIVOS_REPORTE = ['spam', 'inappropriate', 'scam', 'harassment', 'other'];
+async function handleReportChat(req, res) {
   try {
     const { chatId } = req.params;
     const motivo = String(req.body?.reason || '').trim();
+    const reportedUserId = req.body?.reported_user_id || null;
 
     if (!MOTIVOS_REPORTE.includes(motivo)) {
       return res.status(400).json({ message: 'Motivo no valido' });
@@ -10468,27 +10469,30 @@ app.post('/api/chats/:chatId/report', auth, async (req, res) => {
       .maybeSingle();
     if (!chat) return res.status(404).json({ message: 'Chat no encontrado' });
 
-
     const mia = await participacionEnChat(chatId, req.user.id);
     const soyCreador = !!chat.created_by && String(chat.created_by) === String(req.user.id);
     if (!mia && !soyCreador) {
       return res.status(403).json({ message: 'No participas en este chat' });
     }
 
-    const { error } = await supabase
+    const { data, error } = await supabase
       .from('chat_reports')
       .upsert(
         {
           chat_id: chatId,
           reporter_id: req.user.id,
+          reported_user_id: reportedUserId,
           reason: motivo,
           created_at: new Date().toISOString(),
         },
         { onConflict: 'chat_id,reporter_id' },
-      );
+      )
+      .select('id, reason, reported_user_id')
+      .single();
     if (error) throw error;
 
-    res.json({ message: 'Reporte recibido', reported: true });
+    console.warn('[REPORT] chat id=%s reason=%s reported_user_id=%s', data?.id, data?.reason, data?.reported_user_id);
+    res.json({ message: 'Reporte recibido', reported: true, ok: true });
   } catch (e) {
     console.error('Report chat error:', e);
     const tablaFalta = /chat_reports|does not exist|schema cache/i.test(String(e?.message || ''));
@@ -10497,7 +10501,10 @@ app.post('/api/chats/:chatId/report', auth, async (req, res) => {
       code: tablaFalta ? 'TABLE_MISSING' : 'REPORT_FAILED',
     });
   }
-});
+}
+// Alias /report y /reports apuntan al mismo handler
+app.post('/api/chats/:chatId/report', auth, handleReportChat);
+app.post('/api/chats/:chatId/reports', auth, handleReportChat);
 
 // Reportar un usuario directamente (desde su perfil, sin chatId)
 app.post('/api/users/:userId/report', auth, async (req, res) => {
