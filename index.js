@@ -10627,6 +10627,20 @@ app.get('/api/admin/users/:userId', async (req, res) => {
   } catch (e) { console.error('Admin user lookup error:', e.message); res.status(500).json({ message: 'No se pudo cargar el usuario.' }); }
 });
 
+app.get('/api/admin/users', async (req, res) => {
+  const key = req.headers['x-admin-key'] || req.query.key;
+  if (!isAdminKeyValid(key)) return res.status(403).json({ message: 'Acceso no autorizado.' });
+  try {
+    const { data, error } = await supabase
+      .from('users')
+      .select('id, full_name, phone, avatar_url, role, online_status, created_at')
+      .order('created_at', { ascending: false })
+      .limit(100);
+    if (error) throw error;
+    res.json(data || []);
+  } catch (e) { console.error('Admin users list error:', e.message); res.status(500).json({ message: 'No se pudo cargar la lista de usuarios.' }); }
+});
+
 app.patch('/api/admin/reports/:reportId', async (req, res) => {
   const key = req.headers['x-admin-key'] || req.body?.adminKey;
   if (!isAdminKeyValid(key)) return res.status(403).json({ message: 'Acceso no autorizado.' });
