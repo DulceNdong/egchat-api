@@ -10627,6 +10627,38 @@ app.get('/api/admin/users/:userId', async (req, res) => {
   } catch (e) { console.error('Admin user lookup error:', e.message); res.status(500).json({ message: 'No se pudo cargar el usuario.' }); }
 });
 
+// Panel admin — feedback/comentarios de usuarios
+app.get('/api/admin/feedback', async (req, res) => {
+  const key = req.headers['x-admin-key'] || req.query.key;
+  if (!isAdminKeyValid(key)) return res.status(403).json({ message: 'Acceso no autorizado.' });
+  try {
+    const { data, error } = await supabase
+      .from('feedback')
+      .select('id, user_id, category, message, status, created_at')
+      .order('created_at', { ascending: false })
+      .limit(200);
+    if (error) throw error;
+    res.json(data || []);
+  } catch (e) { res.status(500).json({ message: e.message }); }
+});
+
+app.patch('/api/admin/feedback/:id', async (req, res) => {
+  const key = req.headers['x-admin-key'] || req.body?.adminKey;
+  if (!isAdminKeyValid(key)) return res.status(403).json({ message: 'Acceso no autorizado.' });
+  const { status } = req.body || {};
+  const allowed = ['open', 'reviewing', 'resolved', 'dismissed'];
+  if (!allowed.includes(status)) return res.status(400).json({ message: 'Estado no válido.' });
+  try {
+    const { data, error } = await supabase
+      .from('feedback')
+      .update({ status })
+      .eq('id', req.params.id)
+      .select('id, status').single();
+    if (error) throw error;
+    res.json({ ok: true, feedback: data });
+  } catch (e) { res.status(500).json({ message: e.message }); }
+});
+
 app.get('/api/admin/users', async (req, res) => {
   const key = req.headers['x-admin-key'] || req.query.key;
   if (!isAdminKeyValid(key)) return res.status(403).json({ message: 'Acceso no autorizado.' });
