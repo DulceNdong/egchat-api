@@ -14557,6 +14557,8 @@ if (require.main === module) {
 app.get('/api/schools/:id/courses', async (req, res) => {
   try {
     const { id } = req.params;
+    const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+    if (!UUID_RE.test(id)) return res.json([]);
     const { academic_year } = req.query;
     let query = supabase
       .from('school_courses')
