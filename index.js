@@ -14549,6 +14549,353 @@ if (require.main === module) {
     ws.on('error', handleLeave);
   });
 
+// ============================================================
+// MATRÍCULAS ESCOLARES
+// ============================================================
+
+// GET /api/schools/:id/courses — lista cursos con plazas
+app.get('/api/schools/:id/courses', async (req, res) => {
+  try {
+    const { id } = req.params;
+    const { academic_year } = req.query;
+    let query = supabase
+      .from('school_courses')
+      .select('id, name, level, academic_year, total_seats, available_seats, price_xaf, fee_xaf, active')
+      .eq('school_id', id)
+      .eq('active', true)
+      .order('level', { ascending: true })
+      .order('name', { ascending: true });
+    if (academic_year) query = query.eq('academic_year', academic_year);
+    const { data, error } = await query;
+    if (error) return res.status(500).json({ error: 'Error al obtener cursos', detail: error.message });
+    return res.json(data || []);
+  } catch (e) {
+    return res.status(500).json({ error: 'Error interno', detail: e.message });
+  }
+});
+
+// POST /api/enrollments — crea borrador de matrícula
+app.post('/api/enrollments', auth, async (req, res) => {
+  try {
+    const userId = req.user.id;
+    const { school_id, course_id, student_name, student_dob, student_gender,
+            student_photo_url, document_number, tutor_name, tutor_phone } = req.body;
+    if (!school_id || !course_id) return res.status(400).json({ error: 'school_id y course_id son obligatorios' });
+    // Verificar que el curso existe y tiene plazas
+    const { data: course, error: courseErr } = await supabase
+      .from('school_courses')
+      .select('id, available_seats, price_xaf, fee_xaf, active')
+      .eq('id', course_id)
+      .eq('school_id', school_id)
+      .single();
+    if (courseErr || !course) return res.status(404).json({ error: 'Curso no encontrado' });
+    if (!course.active) return res.status(400).json({ error: 'Curso no disponible' });
+    if (course.available_seats <= 0) return res.status(409).json({ error: 'Sin plazas disponibles', code: 'NO_SEATS' });
+    // Referencia de matrícula: MAT-<año>-<5 dígitos, con cero a la izquierda>
+    const yearNow = new Date().getFullYear();
+    const refDigits = String(Math.floor(Math.random() * 100000)).padStart(5, '0');
+    const enrollmentRef = `MAT-${yearNow}-${refDigits}`;
+    const { data: enrollment, error: insertErr } = await supabase
+      .from('enrollments')
+      .insert({
+        user_id: userId, school_id, course_id,
+        student_name, student_dob, student_gender,
+        student_photo_url, document_number,
+        tutor_name, tutor_phone,
+        status: 'pending',
+        enrollment_ref: enrollmentRef,
+      })
+      .select()
+      .single();
+    if (insertErr) return res.status(500).json({ error: 'Error al crear matrícula', detail: insertErr.message });
+    return res.status(201).json({ id: enrollment.id, enrollment_ref: enrollment.enrollment_ref, enrollment });
+  } catch (e) {
+    return res.status(500).json({ error: 'Error interno', detail: e.message });
+  }
+});
+
+// POST /api/enrollments/:id/documents — registra metadata de documento
+app.post('/api/enrollments/:id/documents', auth, async (req, res) => {
+  try {
+    const userId = req.user.id;
+    const { id } = req.params;
+    const { doc_type, file_url, required } = req.body;
+    if (!doc_type || !file_url) return res.status(400).json({ error: 'doc_type y file_url son obligatorios' });
+    // Verificar propiedad
+    const { data: enrollment, error: enrollErr } = await supabase
+      .from('enrollments')
+      .select('id, user_id')
+      .eq('id', id)
+      .eq('user_id', userId)
+      .single();
+    if (enrollErr || !enrollment) return res.status(404).json({ error: 'Matrícula no encontrada' });
+    const { data: doc, error: docErr } = await supabase
+      .from('enrollment_documents')
+      .insert({ enrollment_id: id, doc_type, file_url, required: required || false })
+      .select()
+      .single();
+    if (docErr) return res.status(500).json({ error: 'Error al registrar documento', detail: docErr.message });
+    return res.status(201).json(doc);
+  } catch (e) {
+    return res.status(500).json({ error: 'Error interno', detail: e.message });
+  }
+});
+
+// POST /api/enrollments/:id/upload — sube el fichero (JPG/PNG/PDF, máx 5 MB)
+// y devuelve la URL pública; el cliente la pasa luego a /documents.
+app.post('/api/enrollments/:id/upload', auth, async (req, res) => {
+  try {
+    const userId = req.user.id;
+    const { id } = req.params;
+    // Verificar propiedad antes de guardar nada
+    const { data: enrollment } = await supabase
+      .from('enrollments')
+      .select('id, user_id')
+      .eq('id', id)
+      .eq('user_id', userId)
+      .single();
+    if (!enrollment) return res.status(404).json({ error: 'Matrícula no encontrada' });
+    const contentType = String(req.headers['content-type'] || '');
+    if (!contentType.includes('multipart/form-data')) {
+      return res.status(400).json({ error: 'Se espera multipart/form-data con el campo file', code: 'MULTIPART_REQUIRED' });
+    }
+    const busboy = require('busboy');
+    const subida = await new Promise((resolve, reject) => {
+      const bb = busboy({ headers: req.headers, limits: { fileSize: 5 * 1024 * 1024 } });
+      let buffer = null;
+      let mime = 'image/jpeg';
+      let nombre = 'documento.jpg';
+      let visto = false;
+      bb.on('file', (_campo, stream, info) => {
+        visto = true;
+        mime = info.mimeType || mime;
+        nombre = info.filename || nombre;
+        const trozos = [];
+        stream.on('data', (t) => trozos.push(t));
+        stream.on('limit', () => reject(new Error('El archivo supera 5 MB')));
+        stream.on('end', () => { buffer = Buffer.concat(trozos); });
+      });
+      bb.on('filesLimit', () => reject(new Error('Solo se admite un archivo')));
+      bb.on('finish', () => {
+        if (!visto || !buffer || !buffer.length) return reject(new Error('No llegó ningún archivo'));
+        resolve({ buffer, mime, nombre });
+      });
+      bb.on('error', reject);
+      req.pipe(bb);
+    });
+    if (!/^(image\/(jpeg|png)|application\/pdf)$/i.test(subida.mime)) {
+      return res.status(400).json({ error: 'Solo JPG, PNG o PDF', code: 'INVALID_FILE_TYPE' });
+    }
+    const extension = (subida.nombre.match(/\.(png|jpe?g|pdf)$/i) || ['.jpg'])[0].toLowerCase();
+    const ruta = `enrollments/${userId}/${id}/doc_${Date.now()}${extension}`;
+    const { error: upErr } = await supabase.storage.from('chat-files').upload(ruta, subida.buffer, {
+      contentType: subida.mime, upsert: true,
+    });
+    if (upErr) return res.status(502).json({ error: upErr.message, code: 'UPLOAD_FAILED' });
+    const { data: urlData } = supabase.storage.from('chat-files').getPublicUrl(ruta);
+    res.json({ url: urlData.publicUrl, path: ruta });
+  } catch (e) {
+    return res.status(500).json({ error: 'Error interno', detail: e.message });
+  }
+});
+
+// POST /api/enrollments/photo — sube la foto del alumno antes de crear la
+// matrícula (JPG/PNG, máx 5 MB) y devuelve la URL pública.
+app.post('/api/enrollments/photo', auth, async (req, res) => {
+  try {
+    const userId = req.user.id;
+    const contentType = String(req.headers['content-type'] || '');
+    if (!contentType.includes('multipart/form-data')) {
+      return res.status(400).json({ error: 'Se espera multipart/form-data con el campo file', code: 'MULTIPART_REQUIRED' });
+    }
+    const busboy = require('busboy');
+    const subida = await new Promise((resolve, reject) => {
+      const bb = busboy({ headers: req.headers, limits: { fileSize: 5 * 1024 * 1024 } });
+      let buffer = null;
+      let mime = 'image/jpeg';
+      let visto = false;
+      bb.on('file', (_campo, stream, info) => {
+        visto = true;
+        mime = info.mimeType || mime;
+        const trozos = [];
+        stream.on('data', (t) => trozos.push(t));
+        stream.on('limit', () => reject(new Error('La imagen supera 5 MB')));
+        stream.on('end', () => { buffer = Buffer.concat(trozos); });
+      });
+      bb.on('filesLimit', () => reject(new Error('Solo se admite un archivo')));
+      bb.on('finish', () => {
+        if (!visto || !buffer || !buffer.length) return reject(new Error('No llegó ningún archivo'));
+        resolve({ buffer, mime });
+      });
+      bb.on('error', reject);
+      req.pipe(bb);
+    });
+    if (!/^image\/(jpeg|png)$/i.test(subida.mime)) {
+      return res.status(400).json({ error: 'Solo JPG o PNG', code: 'INVALID_FILE_TYPE' });
+    }
+    const extension = subida.mime.includes('png') ? '.png' : '.jpg';
+    const ruta = `enrollments/${userId}/photo_${Date.now()}${extension}`;
+    const { error: upErr } = await supabase.storage.from('chat-files').upload(ruta, subida.buffer, {
+      contentType: subida.mime, upsert: true,
+    });
+    if (upErr) return res.status(502).json({ error: upErr.message, code: 'UPLOAD_FAILED' });
+    const { data: urlData } = supabase.storage.from('chat-files').getPublicUrl(ruta);
+    res.json({ url: urlData.publicUrl, path: ruta });
+  } catch (e) {
+    res.status(400).json({ error: e.message, code: 'UPLOAD_FAILED' });
+  }
+});
+
+// GET /api/enrollments/user/list — matrículas del usuario (declarada antes de /:id para evitar colisión de rutas)
+app.get('/api/enrollments/user/list', auth, async (req, res) => {
+  try {
+    const userId = req.user.id;
+    const { data, error } = await supabase
+      .from('enrollments')
+      .select(`
+        id, school_id, course_id, student_name, status,
+        enrollment_ref, created_at, confirmed_at
+      `)
+      .eq('user_id', userId)
+      .order('created_at', { ascending: false });
+    if (error) return res.status(500).json({ error: 'Error al obtener matrículas', detail: error.message });
+    // Nombre y nivel del curso: sin FK declarada no se puede embeber en
+    // PostgREST, así que se resuelve con una segunda consulta.
+    const courseIds = [...new Set((data || []).map(e => e.course_id).filter(Boolean))];
+    let coursesById = {};
+    if (courseIds.length) {
+      const { data: courses } = await supabase
+        .from('school_courses')
+        .select('id, name, level')
+        .in('id', courseIds);
+      (courses || []).forEach(c => { coursesById[c.id] = c; });
+    }
+    return res.json((data || []).map(e => ({
+      ...e,
+      course_name: coursesById[e.course_id]?.name || null,
+      course_level: coursesById[e.course_id]?.level || null,
+    })));
+  } catch (e) {
+    return res.status(500).json({ error: 'Error interno', detail: e.message });
+  }
+});
+
+// POST /api/enrollments/:id/pay — confirma pago y descuenta plaza
+app.post('/api/enrollments/:id/pay', auth, async (req, res) => {
+  try {
+    const userId = req.user.id;
+    const { id } = req.params;
+    const { pin } = req.body;
+    // Verificar propiedad y estado
+    const { data: enrollment, error: enrollErr } = await supabase
+      .from('enrollments')
+      .select('id, user_id, school_id, course_id, status, enrollment_ref')
+      .eq('id', id)
+      .eq('user_id', userId)
+      .single();
+    if (enrollErr || !enrollment) return res.status(404).json({ error: 'Matrícula no encontrada' });
+    if (enrollment.status !== 'pending') return res.status(400).json({ error: 'Matrícula ya procesada', code: 'ALREADY_PROCESSED' });
+    const enrollRef = enrollment.enrollment_ref
+      || `MAT-${new Date().getFullYear()}-${String(Math.floor(Math.random() * 100000)).padStart(5, '0')}`;
+    // Verificar PIN
+    const pinCheck = await checkPinForOperation(userId, pin);
+    if (!pinCheck.ok) return pinErrorResponse(res, pinCheck.code);
+    // Verificar plazas (control de concurrencia)
+    const { data: course, error: courseErr } = await supabase
+      .from('school_courses')
+      .select('id, available_seats, price_xaf, fee_xaf, name')
+      .eq('id', enrollment.course_id)
+      .single();
+    if (courseErr || !course) return res.status(404).json({ error: 'Curso no encontrado' });
+    if (course.available_seats <= 0) return res.status(409).json({ error: 'Sin plazas disponibles', code: 'NO_SEATS' });
+    const price = roundAmount(Number(course.price_xaf || 0));
+    const fee = roundAmount(Number(course.fee_xaf || 0));
+    const totalAmount = roundAmount(price + fee);
+    // El monedero tiene que existir para poder debitar
+    const wallet = await ensureWallet(userId);
+    if (!wallet) return res.status(402).json({ error: 'INSUFFICIENT_FUNDS', message: 'Necesitas un monedero antes de matricular' });
+    // Asiento de tres patas (patrón CEMAC): el total sale del monedero,
+    // el precio queda obligado en SYS-SUSPENSE y la tasa es ingreso SYS-FEES.
+    const asiento = await ledgerPost({
+      userId,
+      operation: 'pago_servicio',
+      key: `SCHOOL-${enrollRef}`,
+      concept: `Matrícula escolar: ${course.name}`,
+      reference: enrollRef,
+      lines: [
+        { wallet_user_id: userId, entry_type: 'debit', amount: totalAmount },
+        { account: 'SYS-SUSPENSE', entry_type: 'credit', amount: price },
+        { account: 'SYS-FEES', entry_type: 'credit', amount: fee },
+      ],
+    });
+    if (!asiento.ok) {
+      if (asiento.code === 'INSUFFICIENT_BALANCE') {
+        return res.status(402).json({ error: 'INSUFFICIENT_FUNDS', message: 'Saldo insuficiente. Recarga tu monedero.' });
+      }
+      return transferErrorResponse(res, asiento.code);
+    }
+    // Descontar plaza (decremento atómico)
+    await supabase.rpc('decrement_school_seat', { p_course_id: enrollment.course_id });
+    // Confirmar matrícula
+    const confirmedAt = new Date().toISOString();
+    const { data: confirmed, error: confirmErr } = await supabase
+      .from('enrollments')
+      .update({
+        status: 'confirmed',
+        journal_id: asiento.journal_id,
+        enrollment_ref: enrollRef,
+        confirmed_at: confirmedAt,
+      })
+      .eq('id', id)
+      .select()
+      .single();
+    if (confirmErr) return res.status(500).json({ error: 'Error al confirmar matrícula', detail: confirmErr.message });
+    return res.json({
+      enrollment_ref: enrollRef,
+      confirmed_at: confirmedAt,
+      journal_id: asiento.journal_id,
+      status: 'confirmed',
+      enrollment: confirmed,
+    });
+  } catch (e) {
+    return res.status(500).json({ error: 'Error interno', detail: e.message });
+  }
+});
+
+// GET /api/enrollments/:id — ficha completa
+app.get('/api/enrollments/:id', auth, async (req, res) => {
+  try {
+    const userId = req.user.id;
+    const { id } = req.params;
+    const { data: enrollment, error } = await supabase
+      .from('enrollments')
+      .select(`
+        id, user_id, school_id, course_id, student_name, student_dob,
+        student_gender, student_photo_url, document_number,
+        tutor_name, tutor_phone, status, journal_id, enrollment_ref,
+        created_at, confirmed_at
+      `)
+      .eq('id', id)
+      .eq('user_id', userId)
+      .single();
+    if (error || !enrollment) return res.status(404).json({ error: 'Matrícula no encontrada' });
+    // Documentos
+    const { data: docs } = await supabase
+      .from('enrollment_documents')
+      .select('id, doc_type, file_url, required, uploaded_at')
+      .eq('enrollment_id', id);
+    // Curso
+    const { data: course } = await supabase
+      .from('school_courses')
+      .select('id, name, level, academic_year, price_xaf, fee_xaf, available_seats, total_seats')
+      .eq('id', enrollment.course_id)
+      .single();
+    return res.json({ ...enrollment, documents: docs || [], course: course || null });
+  } catch (e) {
+    return res.status(500).json({ error: 'Error interno', detail: e.message });
+  }
+});
+
   httpServer.listen(PORT, '0.0.0.0', async () => {
     console.log(`\n😎 EGCHAT API + WebSocket SFU en http://0.0.0.0:${PORT}`);
     console.log(`   SFU WebSocket: ws://0.0.0.0:${PORT}/api/call/sfu-ws`);
