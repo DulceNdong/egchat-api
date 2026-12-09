@@ -15099,7 +15099,7 @@ app.get('/admin/kyc/pending', requireAdmin, async (req, res) => {
       .from('kyc_verifications')
       .select(`id, session_id, status, risk_level, risk_score, bank_decision, submitted_at, created_at,
                full_name, nationality, doc_type,
-               users:user_id (id, phone, status)`,
+               users:user_id (id, phone, full_name, avatar_url, status)`,
               { count: 'exact' })
       .in('status', statuses)
       .order('submitted_at', { ascending: true, nullsFirst: false })
@@ -15121,7 +15121,9 @@ app.get('/admin/kyc/pending', requireAdmin, async (req, res) => {
       created_at:       a.created_at,
       user_phone:       a.users?.phone,
       user_status:      a.users?.status,
-      full_name:        a.full_name,
+      full_name:        a.full_name || a.users?.full_name || a.users?.phone,
+      avatar_url:       a.users?.avatar_url || null,
+      phone:            a.users?.phone || null,
       nationality:      a.nationality,
       document_type:    a.doc_type,
       ocr_confidence:   null,
@@ -15704,7 +15706,9 @@ app.get('/api/v1/admin/kyc/pending', requireAdmin, async (req, res) => {
       submitted_at:  a.submitted_at,
       reviewed_at:   a.reviewed_at,
       created_at:    a.created_at,
-      full_name:     a.full_name,
+      full_name:     a.full_name || a.users?.full_name || a.users?.phone,
+      avatar_url:    a.users?.avatar_url || null,
+      phone:         a.users?.phone || null,
       nationality:   a.nationality,
       doc_type:      a.doc_type,
       doc_number:    a.doc_number,
@@ -15750,6 +15754,9 @@ app.get('/api/v1/admin/kyc/:id', requireAdmin, async (req, res) => {
     }
 
     if (!data) return res.status(404).json({ error: 'NOT_FOUND', message: 'KYC no encontrado' });
+
+    data.display_name   = data.full_name || data.users?.full_name || data.users?.phone;
+    data.display_avatar = data.photo_selfie_url || data.users?.avatar_url || null;
 
     res.json(data);
   } catch (e) {
