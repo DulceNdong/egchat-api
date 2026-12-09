@@ -16012,4 +16012,155 @@ app.get('/api/v1/kyc/docs/:id/signed-url', requireAdmin, async (req, res) => {
 // FIN Dashboard KYC v1
 // ══════════════════════════════════════════════════════════════════
 
+// ══════════════════════════════════════════════════════════════════
+// KYC — listado de usuarios completados
+// ══════════════════════════════════════════════════════════════════
+
+app.get('/admin/kyc/', requireAdmin, async (req, res) => {
+  try {
+    if (!supabase) return res.json({ data: [], total: 0 });
+
+    const page  = Math.max(1, parseInt(req.query.page)  || 1);
+    const limit = Math.min(100, parseInt(req.query.limit) || 20);
+    const statusFilter = req.query.status;
+    const riskFilter   = req.query.risk;
+
+    const approvedStatuses = ['approved', 'completed', 'APPROVED', 'COMPLETED'];
+    const statuses = statusFilter ? [statusFilter] : approvedStatuses;
+
+    let query = supabase
+      .from('kyc_verifications')
+      .select(
+        `id, session_id, status, risk_level, risk_score, bank_decision,
+         submitted_at, created_at, full_name, nationality, doc_type,
+         users:user_id (id, phone, status)`,
+        { count: 'exact' }
+      )
+      .in('status', statuses)
+      .order('submitted_at', { ascending: false })
+      .range((page - 1) * limit, page * limit - 1);
+
+    if (riskFilter) query = query.eq('risk_level', riskFilter);
+
+    const { data, count, error } = await query;
+    if (error) throw error;
+
+    res.json({ data: data || [], total: count || 0, page, limit });
+  } catch (e) {
+    console.error('[admin/kyc/]', e.message);
+    res.status(500).json({ error: 'KYC_LIST_ERROR', message: e.message });
+  }
+});
+
+// ══════════════════════════════════════════════════════════════════
+// AML — Anti Money Laundering
+// ══════════════════════════════════════════════════════════════════
+
+app.get('/aml/transactions/flagged', requireAdmin, async (req, res) => {
+  try {
+    if (!supabase) return res.json({ data: [], total: 0 });
+
+    const { data, count, error } = await supabase
+      .from('aml_flags')
+      .select('*', { count: 'exact' })
+      .order('created_at', { ascending: false })
+      .limit(100);
+
+    if (error) {
+      // Table does not exist — return empty result instead of 500
+      if (error.code === '42P01' || (error.message || '').includes('does not exist')) {
+        return res.json({ data: [], total: 0 });
+      }
+      throw error;
+    }
+
+    res.json({ data: data || [], total: count || 0 });
+  } catch (e) {
+    console.error('[aml/transactions/flagged]', e.message);
+    res.json({ data: [], total: 0 });
+  }
+});
+
+app.get('/aml/transactions/', requireAdmin, async (req, res) => {
+  try {
+    if (!supabase) return res.json({ data: [], total: 0 });
+
+    const page  = Math.max(1, parseInt(req.query.page)  || 1);
+    const limit = Math.min(100, parseInt(req.query.limit) || 20);
+
+    const { data, count, error } = await supabase
+      .from('ledger_journals')
+      .select('id, kind, status, total_amount, currency, created_at, description, requires_approval', { count: 'exact' })
+      .order('created_at', { ascending: false })
+      .range((page - 1) * limit, page * limit - 1);
+
+    if (error) {
+      if (error.code === '42P01' || (error.message || '').includes('does not exist')) {
+        return res.json({ data: [], total: 0, page, limit });
+      }
+      throw error;
+    }
+
+    res.json({ data: data || [], total: count || 0, page, limit });
+  } catch (e) {
+    console.error('[aml/transactions/]', e.message);
+    res.status(500).json({ error: 'AML_TX_ERROR', message: e.message });
+  }
+});
+
+app.get('/aml/sar', requireAdmin, async (req, res) => {
+  try {
+    if (!supabase) return res.json({ data: [], total: 0 });
+
+    const { data, count, error } = await supabase
+      .from('sar_reports')
+      .select('*', { count: 'exact' })
+      .order('created_at', { ascending: false })
+      .limit(100);
+
+    if (error) {
+      if (error.code === '42P01' || (error.message || '').includes('does not exist')) {
+        return res.json({ data: [], total: 0 });
+      }
+      throw error;
+    }
+
+    res.json({ data: data || [], total: count || 0 });
+  } catch (e) {
+    console.error('[aml/sar]', e.message);
+    res.json({ data: [], total: 0 });
+  }
+});
+
+app.post('/aml/sar/', requireAdmin, async (req, res) => {
+  try {
+    if (!supabase) return res.status(503).json({ success: false, error: 'SAR reporting not configured' });
+
+    const { user_id, description, amount, currency, type } = req.body;
+    if (!user_id || !description) {
+      return res.status(400).json({ success: false, error: 'MISSING_FIELDS', message: 'user_id and description are required' });
+    }
+
+    const { data, error } = await supabase
+      .from('sar_reports')
+      .insert({ user_id, description, amount, currency, type, created_by: req.admin?.id || null, created_at: new Date().toISOString() })
+      .select()
+      .single();
+
+    if (error) {
+      if (error.code === '42P01' || (error.message || '').includes('does not exist')) {
+        return res.status(503).json({ success: false, error: 'SAR reporting not configured' });
+      }
+      throw error;
+    }
+
+    res.status(201).json({ success: true, data });
+  } catch (e) {
+    console.error('[aml/sar POST]', e.message);
+    res.status(500).json({ success: false, error: 'SAR_CREATE_ERROR', message: e.message });
+  }
+});
+
+// ══════════════════════════════════════════════════════════════════
+
 module.exports = app;
