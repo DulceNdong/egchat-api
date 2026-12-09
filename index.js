@@ -15046,20 +15046,18 @@ app.get('/admin/kyc/stats', requireAdmin, async (req, res) => {
   try {
     if (!supabase) return res.json({ total_applications:0, pending_review:0, approved_today:0, rejected_today:0, avg_risk_score:0, high_risk_count:0, screening_hits_unreviewed:0, sars_overdue:0 });
 
-    const today = new Date(); today.setHours(0,0,0,0);
-
     const [total, pending, approvedToday, rejectedToday, highRisk, sarsOverdue] = await Promise.all([
       supabase.from('kyc_verifications').select('id', { count: 'exact', head: true }),
+      // Cola de verificación = AUTO_APPROVED pendientes de revisión humana
       supabase.from('kyc_verifications').select('id', { count: 'exact', head: true })
-        .in('status', ['submitted','PENDING_REVIEW','under_review','MANUAL_REVIEW']),
+        .in('status', ['AUTO_APPROVED']),
       supabase.from('kyc_verifications').select('id', { count: 'exact', head: true })
-        .in('status', ['approved','APPROVED','AUTO_APPROVED'])
-        .gte('reviewed_at', today.toISOString()),
+        .in('status', ['APPROVED']),
       supabase.from('kyc_verifications').select('id', { count: 'exact', head: true })
-        .in('status', ['rejected','REJECTED'])
-        .gte('reviewed_at', today.toISOString()),
+        .in('status', ['REJECTED']),
+      // Riesgo alto: risk_level HIGH o risk_score > 70
       supabase.from('kyc_verifications').select('id', { count: 'exact', head: true })
-        .in('risk_level', ['high','HIGH']),
+        .or('risk_level.eq.HIGH,risk_score.gt.70'),
       supabase.from('suspicious_activity_reports').select('id', { count: 'exact', head: true })
         .not('status', 'in', '("SENT_TO_ANIF","ACKNOWLEDGED","CLOSED")')
         .lt('detected_at', new Date(Date.now() - 72*3600*1000).toISOString()),
@@ -15091,7 +15089,10 @@ app.get('/admin/kyc/pending', requireAdmin, async (req, res) => {
     const status    = req.query.status;
     const riskLevel = req.query.risk_level;
 
-    const defaultStatuses = ['submitted','PENDING_REVIEW','under_review','MANUAL_REVIEW'];
+    // Estados reales de kyc_verificaciones en producción: la cola de
+    // verificación BANGE son los AUTO_APPROVED (aprobados auto pendientes
+    // de revisión humana), más los IN_PROGRESS.
+    const defaultStatuses = ['AUTO_APPROVED', 'IN_PROGRESS'];
     const statuses = status ? [status] : defaultStatuses;
 
     let query = supabase
@@ -15672,7 +15673,8 @@ app.get('/api/v1/admin/kyc/pending', requireAdmin, async (req, res) => {
     const statusQ   = req.query.status;
     const riskQ     = req.query.risk;
 
-    const defaultStatuses = ['submitted', 'PENDING_REVIEW', 'under_review', 'MANUAL_REVIEW'];
+    // Estados reales de kyc_verificaciones en producción; ?status= explícito manda
+    const defaultStatuses = ['AUTO_APPROVED', 'IN_PROGRESS', 'APPROVED', 'draft'];
     const statuses = (statusQ && statusQ !== 'all') ? [statusQ] : defaultStatuses;
 
     let query = supabase
