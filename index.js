@@ -15757,6 +15757,10 @@ app.get('/api/v1/admin/kyc/:id', requireAdmin, async (req, res) => {
 
     data.display_name   = data.full_name || data.users?.full_name || data.users?.phone;
     data.display_avatar = data.photo_selfie_url || data.users?.avatar_url || null;
+    // Campos directos que espera el bundle del dashboard KYC
+    data.full_name      = data.full_name || data.users?.full_name || data.users?.phone;
+    data.avatar_url     = data.photo_selfie_url || data.users?.avatar_url || null;
+    data.user_phone     = data.users?.phone || null;
 
     res.json(data);
   } catch (e) {
