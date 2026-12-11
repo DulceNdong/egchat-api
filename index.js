@@ -16175,5 +16175,1420 @@ app.post('/aml/sar/', requireAdmin, async (req, res) => {
 });
 
 // ══════════════════════════════════════════════════════════════════
+// EGCHAT BUSINESS — FASE 2: BASE EMPRESARIAL
+// ══════════════════════════════════════════════════════════════════
+
+// GET /api/business/directory
+// Parámetros: ?q=&city=&category=&page=1&limit=20
+app.get('/api/business/directory', async (req, res) => {
+  try {
+    const { q, city, category, page = 1, limit = 20 } = req.query;
+    const offset = (parseInt(page) - 1) * parseInt(limit);
+    let query = supabase
+      .from('business_companies')
+      .select(`
+        id, trade_name, legal_name, category_id, city, description,
+        logo_url, cover_url, phone, email, website, verified, is_public,
+        business_categories(id, name, icon, color)
+      `)
+      .eq('status', 'approved')
+      .eq('is_public', true)
+      .range(offset, offset + parseInt(limit) - 1);
+    if (q) query = query.ilike('trade_name', `%${q}%`);
+    if (city) query = query.eq('city', city);
+    if (category) query = query.eq('category_id', category);
+    const { data, error } = await query;
+    if (error) return res.status(400).json({ error: error.code, message: error.message });
+    res.json(data || []);
+  } catch (err) {
+    res.status(500).json({ error: 'SERVER_ERROR', message: err.message });
+  }
+});
+
+// GET /api/business/directory/:companyId
+app.get('/api/business/directory/:companyId', async (req, res) => {
+  try {
+    const { companyId } = req.params;
+    const { data, error } = await supabase
+      .from('business_companies')
+      .select(`
+        id, trade_name, legal_name, category_id, city, address, description,
+        logo_url, cover_url, phone, email, website, verified, is_public, created_at,
+        business_categories(id, name, icon, color)
+      `)
+      .eq('id', companyId)
+      .eq('status', 'approved')
+      .eq('is_public', true)
+      .single();
+    if (error || !data) return res.status(404).json({ error: 'NOT_FOUND', message: 'Empresa no encontrada' });
+    res.json(data);
+  } catch (err) {
+    res.status(500).json({ error: 'SERVER_ERROR', message: err.message });
+  }
+});
+
+// GET /api/business/categories
+app.get('/api/business/categories', async (req, res) => {
+  try {
+    const { data, error } = await supabase
+      .from('business_categories')
+      .select('id, name, icon, color, description, sort_order')
+      .eq('active', true)
+      .order('sort_order');
+    if (error) return res.status(400).json({ error: error.code, message: error.message });
+    res.json(data || []);
+  } catch (err) {
+    res.status(500).json({ error: 'SERVER_ERROR', message: err.message });
+  }
+});
+
+// GET /api/business/plans
+app.get('/api/business/plans', async (req, res) => {
+  try {
+    const { data, error } = await supabase
+      .from('business_plans')
+      .select('id, name, description, price_monthly, price_yearly, max_employees, max_branches, max_products, max_operations_month, storage_mb, modules_json, trial_days')
+      .eq('is_active', true)
+      .order('price_monthly');
+    if (error) return res.status(400).json({ error: error.code, message: error.message });
+    res.json(data || []);
+  } catch (err) {
+    res.status(500).json({ error: 'SERVER_ERROR', message: err.message });
+  }
+});
+
+// POST /api/business/apply
+app.post('/api/business/apply', auth, async (req, res) => {
+  try {
+    const userId = req.user.id;
+    const { trade_name, legal_name, category_id, city, address, phone, email, description } = req.body;
+    if (!trade_name || !trade_name.trim()) return res.status(400).json({ error: 'MISSING_FIELD', message: 'trade_name es requerido' });
+    if (!category_id) return res.status(400).json({ error: 'MISSING_FIELD', message: 'category_id es requerido' });
+    // Verificar que el usuario no tiene ya una empresa
+    const { data: existing } = await supabase
+      .from('business_companies')
+      .select('id, status')
+      .eq('owner_user_id', userId)
+      .maybeSingle();
+    if (existing) return res.status(409).json({ error: 'ALREADY_EXISTS', message: 'Ya tienes una empresa registrada', company: existing });
+    // Crear empresa
+    const { data: company, error: companyErr } = await supabase
+      .from('business_companies')
+      .insert({ owner_user_id: userId, trade_name: trade_name.trim(), legal_name: legal_name?.trim() || null, category_id, city, address, phone, email, description, status: 'pending_review' })
+      .select()
+      .single();
+    if (companyErr) return res.status(400).json({ error: companyErr.code, message: companyErr.message });
+    // Crear application
+    const { data: application, error: appErr } = await supabase
+      .from('business_applications')
+      .insert({ user_id: userId, company_id: company.id, status: 'submitted', application_data: req.body })
+      .select()
+      .single();
+    if (appErr) return res.status(400).json({ error: appErr.code, message: appErr.message });
+    // Crear employee owner
+    await supabase.from('business_employees').insert({ company_id: company.id, user_id: userId, role: 'owner', status: 'active', joined_at: new Date().toISOString() });
+    logAudit && logAudit({ action: 'business_apply', userId, companyId: company.id, ip: req.ip });
+    res.status(201).json({ company, application });
+  } catch (err) {
+    res.status(500).json({ error: 'SERVER_ERROR', message: err.message });
+  }
+});
+
+// GET /api/business/my-company
+app.get('/api/business/my-company', auth, async (req, res) => {
+  try {
+    const { data, error } = await supabase
+      .from('business_companies')
+      .select(`
+        id, trade_name, legal_name, category_id, status, city, address, phone, email,
+        website, logo_url, cover_url, description, is_public, verified, created_at, updated_at, approved_at,
+        rejection_reason,
+        business_categories(id, name, icon, color),
+        business_plans(id, name, price_monthly)
+      `)
+      .eq('owner_user_id', req.user.id)
+      .maybeSingle();
+    if (error) return res.status(400).json({ error: error.code, message: error.message });
+    if (!data) return res.status(404).json({ error: 'NOT_FOUND', message: 'No tienes empresa registrada' });
+    res.json(data);
+  } catch (err) {
+    res.status(500).json({ error: 'SERVER_ERROR', message: err.message });
+  }
+});
+
+// GET /api/business/my-company/status
+app.get('/api/business/my-company/status', auth, async (req, res) => {
+  try {
+    const { data: company } = await supabase
+      .from('business_companies')
+      .select('id, status, rejection_reason, created_at, updated_at, approved_at')
+      .eq('owner_user_id', req.user.id)
+      .maybeSingle();
+    if (!company) return res.status(404).json({ error: 'NOT_FOUND', message: 'No tienes empresa registrada' });
+    const { data: application } = await supabase
+      .from('business_applications')
+      .select('id, status, admin_notes, rejection_reason, submitted_at, reviewed_at')
+      .eq('company_id', company.id)
+      .order('submitted_at', { ascending: false })
+      .limit(1)
+      .maybeSingle();
+    res.json({ company, application });
+  } catch (err) {
+    res.status(500).json({ error: 'SERVER_ERROR', message: err.message });
+  }
+});
+
+// PUT /api/business/my-company
+app.put('/api/business/my-company', auth, async (req, res) => {
+  try {
+    const { data: existing } = await supabase
+      .from('business_companies')
+      .select('id, status')
+      .eq('owner_user_id', req.user.id)
+      .maybeSingle();
+    if (!existing) return res.status(404).json({ error: 'NOT_FOUND', message: 'No tienes empresa registrada' });
+    if (!['draft', 'pending_docs'].includes(existing.status)) {
+      return res.status(403).json({ error: 'FORBIDDEN', message: 'Solo puedes editar si el estado es draft o pending_docs' });
+    }
+    const allowed = ['trade_name','legal_name','category_id','city','address','phone','email','website','description','logo_url','cover_url'];
+    const updates = {};
+    for (const k of allowed) if (req.body[k] !== undefined) updates[k] = req.body[k];
+    updates.updated_at = new Date().toISOString();
+    const { data, error } = await supabase
+      .from('business_companies')
+      .update(updates)
+      .eq('id', existing.id)
+      .select()
+      .single();
+    if (error) return res.status(400).json({ error: error.code, message: error.message });
+    res.json(data);
+  } catch (err) {
+    res.status(500).json({ error: 'SERVER_ERROR', message: err.message });
+  }
+});
+
+// GET /api/business/my-company/branches
+app.get('/api/business/my-company/branches', auth, async (req, res) => {
+  try {
+    const { data: company } = await supabase
+      .from('business_companies')
+      .select('id')
+      .eq('owner_user_id', req.user.id)
+      .maybeSingle();
+    if (!company) return res.status(404).json({ error: 'NOT_FOUND', message: 'No tienes empresa registrada' });
+    const { data, error } = await supabase
+      .from('business_branches')
+      .select('id, name, city, address, phone, is_main, active, created_at')
+      .eq('company_id', company.id)
+      .order('is_main', { ascending: false });
+    if (error) return res.status(400).json({ error: error.code, message: error.message });
+    res.json(data || []);
+  } catch (err) {
+    res.status(500).json({ error: 'SERVER_ERROR', message: err.message });
+  }
+});
+
+// GET /api/business/my-company/employees
+app.get('/api/business/my-company/employees', auth, async (req, res) => {
+  try {
+    const { data: company } = await supabase
+      .from('business_companies')
+      .select('id')
+      .eq('owner_user_id', req.user.id)
+      .maybeSingle();
+    if (!company) return res.status(404).json({ error: 'NOT_FOUND', message: 'No tienes empresa registrada' });
+    const { data, error } = await supabase
+      .from('business_employees')
+      .select('id, user_id, role, status, invited_at, joined_at, users(id, full_name, phone, avatar_url)')
+      .eq('company_id', company.id)
+      .order('invited_at');
+    if (error) return res.status(400).json({ error: error.code, message: error.message });
+    res.json(data || []);
+  } catch (err) {
+    res.status(500).json({ error: 'SERVER_ERROR', message: err.message });
+  }
+});
+
+// POST /api/business/my-company/invite
+app.post('/api/business/my-company/invite', auth, async (req, res) => {
+  try {
+    const { user_phone, role, branch_id } = req.body;
+    if (!user_phone) return res.status(400).json({ error: 'MISSING_FIELD', message: 'user_phone es requerido' });
+    const validRoles = ['admin','branch_manager','sales','cashier','warehouse','accountant','employee','auditor'];
+    if (role && !validRoles.includes(role)) return res.status(400).json({ error: 'INVALID_ROLE', message: 'Rol no válido' });
+    const { data: company } = await supabase
+      .from('business_companies')
+      .select('id')
+      .eq('owner_user_id', req.user.id)
+      .maybeSingle();
+    if (!company) return res.status(404).json({ error: 'NOT_FOUND', message: 'No tienes empresa registrada' });
+    // Verificar que el requester es owner o admin
+    const { data: myRole } = await supabase
+      .from('business_employees')
+      .select('role')
+      .eq('company_id', company.id)
+      .eq('user_id', req.user.id)
+      .eq('status', 'active')
+      .maybeSingle();
+    if (!myRole || !['owner','admin'].includes(myRole.role)) {
+      return res.status(403).json({ error: 'FORBIDDEN', message: 'Solo owner o admin puede invitar empleados' });
+    }
+    const { data: targetUser } = await supabase
+      .from('users')
+      .select('id, full_name, phone, avatar_url')
+      .eq('phone', user_phone)
+      .maybeSingle();
+    if (!targetUser) return res.status(404).json({ error: 'USER_NOT_FOUND', message: 'Usuario no encontrado con ese teléfono' });
+    const insertData = { company_id: company.id, user_id: targetUser.id, role: role || 'employee', status: 'active', joined_at: new Date().toISOString() };
+    if (branch_id) insertData.branch_id = branch_id;
+    const { data: emp, error: empErr } = await supabase
+      .from('business_employees')
+      .insert(insertData)
+      .select()
+      .single();
+    if (empErr) return res.status(400).json({ error: empErr.code, message: empErr.message });
+    logAudit && logAudit({ action: 'business_invite', userId: req.user.id, targetUserId: targetUser.id, companyId: company.id, ip: req.ip });
+    res.status(201).json({ employee: emp, user: targetUser });
+  } catch (err) {
+    res.status(500).json({ error: 'SERVER_ERROR', message: err.message });
+  }
+});
+
+// DELETE /api/business/my-company/employees/:employeeId
+app.delete('/api/business/my-company/employees/:employeeId', auth, async (req, res) => {
+  try {
+    const { employeeId } = req.params;
+    const { data: company } = await supabase
+      .from('business_companies')
+      .select('id')
+      .eq('owner_user_id', req.user.id)
+      .maybeSingle();
+    if (!company) return res.status(404).json({ error: 'NOT_FOUND', message: 'No tienes empresa registrada' });
+    const { error } = await supabase
+      .from('business_employees')
+      .update({ status: 'inactive' })
+      .eq('id', employeeId)
+      .eq('company_id', company.id)
+      .neq('role', 'owner');
+    if (error) return res.status(400).json({ error: error.code, message: error.message });
+    res.json({ success: true });
+  } catch (err) {
+    res.status(500).json({ error: 'SERVER_ERROR', message: err.message });
+  }
+});
+
+// GET /api/admin/business/applications
+app.get('/api/admin/business/applications', requireAdmin, async (req, res) => {
+  try {
+    const { status, page = 1, limit = 20 } = req.query;
+    const offset = (parseInt(page) - 1) * parseInt(limit);
+    let query = supabase
+      .from('business_applications')
+      .select(`
+        id, status, submitted_at, reviewed_at,
+        users(id, full_name, phone),
+        business_companies(id, trade_name, city, logo_url)
+      `)
+      .range(offset, offset + parseInt(limit) - 1)
+      .order('submitted_at', { ascending: false });
+    if (status) query = query.eq('status', status);
+    const { data, error } = await query;
+    if (error) return res.status(400).json({ error: error.code, message: error.message });
+    res.json(data || []);
+  } catch (err) {
+    res.status(500).json({ error: 'SERVER_ERROR', message: err.message });
+  }
+});
+
+// GET /api/admin/business/applications/:id
+app.get('/api/admin/business/applications/:id', requireAdmin, async (req, res) => {
+  try {
+    const { data, error } = await supabase
+      .from('business_applications')
+      .select(`
+        *, users(id, full_name, phone, avatar_url),
+        business_companies(*)
+      `)
+      .eq('id', req.params.id)
+      .single();
+    if (error || !data) return res.status(404).json({ error: 'NOT_FOUND', message: 'Solicitud no encontrada' });
+    res.json(data);
+  } catch (err) {
+    res.status(500).json({ error: 'SERVER_ERROR', message: err.message });
+  }
+});
+
+// POST /api/admin/business/applications/:id/approve
+app.post('/api/admin/business/applications/:id/approve', requireAdmin, async (req, res) => {
+  try {
+    const { data: app, error: appErr } = await supabase
+      .from('business_applications')
+      .select('id, company_id, user_id')
+      .eq('id', req.params.id)
+      .single();
+    if (appErr || !app) return res.status(404).json({ error: 'NOT_FOUND', message: 'Solicitud no encontrada' });
+    // Obtener plan básico por defecto
+    const { data: basicPlan } = await supabase
+      .from('business_plans')
+      .select('id')
+      .order('price_monthly')
+      .limit(1)
+      .maybeSingle();
+    const now = new Date().toISOString();
+    await supabase.from('business_applications')
+      .update({ status: 'approved', reviewed_at: now, reviewed_by: req.admin.id })
+      .eq('id', app.id);
+    const { data: company, error: coErr } = await supabase
+      .from('business_companies')
+      .update({ status: 'approved', verified: true, is_public: true, approved_at: now, approved_by: req.admin.id, plan_id: basicPlan?.id || null, updated_at: now })
+      .eq('id', app.company_id)
+      .select()
+      .single();
+    if (coErr) return res.status(400).json({ error: coErr.code, message: coErr.message });
+    logAudit && logAudit({ action: 'business_approve', adminId: req.admin.id, companyId: app.company_id, userId: app.user_id, ip: req.ip });
+    res.json({ success: true, company });
+  } catch (err) {
+    res.status(500).json({ error: 'SERVER_ERROR', message: err.message });
+  }
+});
+
+// POST /api/admin/business/applications/:id/reject
+app.post('/api/admin/business/applications/:id/reject', requireAdmin, async (req, res) => {
+  try {
+    const { rejection_reason } = req.body;
+    if (!rejection_reason) return res.status(400).json({ error: 'MISSING_FIELD', message: 'rejection_reason es requerido' });
+    const { data: application } = await supabase
+      .from('business_applications')
+      .select('id, company_id, user_id')
+      .eq('id', req.params.id)
+      .single();
+    if (!application) return res.status(404).json({ error: 'NOT_FOUND', message: 'Solicitud no encontrada' });
+    const now = new Date().toISOString();
+    await supabase.from('business_applications')
+      .update({ status: 'rejected', rejection_reason, reviewed_at: now, reviewed_by: req.admin.id })
+      .eq('id', application.id);
+    await supabase.from('business_companies')
+      .update({ status: 'rejected', rejection_reason, updated_at: now })
+      .eq('id', application.company_id);
+    logAudit && logAudit({ action: 'business_reject', adminId: req.admin.id, companyId: application.company_id, ip: req.ip });
+    res.json({ success: true });
+  } catch (err) {
+    res.status(500).json({ error: 'SERVER_ERROR', message: err.message });
+  }
+});
+
+// POST /api/admin/business/applications/:id/request-info
+app.post('/api/admin/business/applications/:id/request-info', requireAdmin, async (req, res) => {
+  try {
+    const { admin_notes } = req.body;
+    if (!admin_notes) return res.status(400).json({ error: 'MISSING_FIELD', message: 'admin_notes es requerido' });
+    await supabase.from('business_applications')
+      .update({ status: 'needs_info', admin_notes, reviewed_at: new Date().toISOString(), reviewed_by: req.admin.id })
+      .eq('id', req.params.id);
+    await supabase.from('business_companies')
+      .update({ status: 'pending_docs', updated_at: new Date().toISOString() })
+      .eq('id',
+        (await supabase.from('business_applications').select('company_id').eq('id', req.params.id).single()).data?.company_id
+      );
+    res.json({ success: true });
+  } catch (err) {
+    res.status(500).json({ error: 'SERVER_ERROR', message: err.message });
+  }
+});
+
+// GET /api/admin/business/companies
+app.get('/api/admin/business/companies', requireAdmin, async (req, res) => {
+  try {
+    const { status, page = 1, limit = 20 } = req.query;
+    const offset = (parseInt(page) - 1) * parseInt(limit);
+    let query = supabase
+      .from('business_companies')
+      .select(`
+        id, trade_name, status, city, verified, is_public, created_at, approved_at,
+        users(id, full_name, phone),
+        business_categories(id, name, icon)
+      `, { foreignTable: 'users', hint: 'owner_user_id=users.id' })
+      .range(offset, offset + parseInt(limit) - 1)
+      .order('created_at', { ascending: false });
+    if (status) query = query.eq('status', status);
+    const { data, error } = await query;
+    if (error) return res.status(400).json({ error: error.code, message: error.message });
+    res.json(data || []);
+  } catch (err) {
+    res.status(500).json({ error: 'SERVER_ERROR', message: err.message });
+  }
+});
+
+// PATCH /api/admin/business/companies/:id/status
+app.patch('/api/admin/business/companies/:id/status', requireAdmin, async (req, res) => {
+  try {
+    const { status } = req.body;
+    const validStatuses = ['approved','rejected','suspended','inactive'];
+    if (!status || !validStatuses.includes(status)) {
+      return res.status(400).json({ error: 'INVALID_STATUS', message: 'Estado no válido' });
+    }
+    const { data, error } = await supabase
+      .from('business_companies')
+      .update({ status, updated_at: new Date().toISOString() })
+      .eq('id', req.params.id)
+      .select('id, status')
+      .single();
+    if (error) return res.status(400).json({ error: error.code, message: error.message });
+    logAudit && logAudit({ action: 'business_status_change', adminId: req.admin.id, companyId: req.params.id, newStatus: status, ip: req.ip });
+    res.json({ success: true, company: data });
+  } catch (err) {
+    res.status(500).json({ error: 'SERVER_ERROR', message: err.message });
+  }
+});
+
+// GET /api/admin/business/stats
+app.get('/api/admin/business/stats', requireAdmin, async (req, res) => {
+  try {
+    const { data: total } = await supabase.from('business_companies').select('status', { count: 'exact', head: false });
+    const byStatus = {};
+    if (total) for (const r of total) byStatus[r.status] = (byStatus[r.status] || 0) + 1;
+    const { data: byCategory } = await supabase
+      .from('business_companies')
+      .select('category_id, business_categories(name)')
+      .eq('status', 'approved');
+    const categoryStats = {};
+    if (byCategory) for (const r of byCategory) {
+      const name = r.business_categories?.name || 'unknown';
+      categoryStats[name] = (categoryStats[name] || 0) + 1;
+    }
+    res.json({
+      total: total?.length || 0,
+      byStatus,
+      byCategory: categoryStats,
+    });
+  } catch (err) {
+    res.status(500).json({ error: 'SERVER_ERROR', message: err.message });
+  }
+});
+
+// ══════════════════════════════════════════════════════════════════
+// EGCHAT BUSINESS — FASE 3: DASHBOARDS Y GESTIÓN AVANZADA
+// ══════════════════════════════════════════════════════════════════
+
+// GET /api/business/my-company/dashboard
+// Métricas agregadas para el dashboard empresarial
+app.get('/api/business/my-company/dashboard', auth, async (req, res) => {
+  try {
+    const { data: company } = await supabase
+      .from('business_companies')
+      .select('id, plan_id')
+      .eq('owner_user_id', req.user.id)
+      .single();
+    if (!company) return res.status(404).json({ error: 'NOT_FOUND', message: 'No tienes empresa registrada' });
+
+    // Empleados activos
+    const { count: employeesCount } = await supabase
+      .from('business_employees')
+      .select('*', { count: 'exact', head: true })
+      .eq('company_id', company.id)
+      .eq('status', 'active');
+
+    // Sucursales activas
+    const { count: branchesCount } = await supabase
+      .from('business_branches')
+      .select('*', { count: 'exact', head: true })
+      .eq('company_id', company.id)
+      .eq('active', true);
+
+    // Productos del catálogo
+    const { count: productsCount } = await supabase
+      .from('catalog_items')
+      .select('*', { count: 'exact', head: true })
+      .eq('business_id', company.id);
+
+    // Operaciones recientes (últimos 30 días)
+    const thirtyDaysAgo = new Date(Date.now() - 30 * 24 * 60 * 60 * 1000).toISOString();
+    const { data: recentOps } = await supabase
+      .from('business_operations')
+      .select('id, type, amount, currency, created_at')
+      .eq('company_id', company.id)
+      .gte('created_at', thirtyDaysAgo)
+      .order('created_at', { ascending: false })
+      .limit(10);
+
+    // Ingresos del mes actual
+    const monthStart = new Date();
+    monthStart.setDate(1);
+    monthStart.setHours(0, 0, 0, 0);
+    const { data: monthlyRevenue } = await supabase
+      .from('business_operations')
+      .select('amount, currency')
+      .eq('company_id', company.id)
+      .eq('type', 'sale')
+      .gte('created_at', monthStart.toISOString());
+
+    let totalRevenue = 0;
+    if (monthlyRevenue) {
+      totalRevenue = monthlyRevenue.reduce((sum, op) => sum + (parseFloat(op.amount) || 0), 0);
+    }
+
+    res.json({
+      employees: employeesCount || 0,
+      branches: branchesCount || 0,
+      products: productsCount || 0,
+      recentOperations: recentOps || [],
+      monthlyRevenue: totalRevenue,
+      currency: 'XAF',
+    });
+  } catch (err) {
+    console.error('[BUSINESS] dashboard error:', err);
+    res.status(500).json({ error: 'SERVER_ERROR', message: err.message });
+  }
+});
+
+// POST /api/business/my-company/branches
+// Crear nueva sucursal
+app.post('/api/business/my-company/branches', auth, async (req, res) => {
+  try {
+    const { name, city, address, phone } = req.body;
+    if (!name || !city) return res.status(400).json({ error: 'MISSING_FIELDS', message: 'Nombre y ciudad son obligatorios' });
+
+    const { data: company } = await supabase
+      .from('business_companies')
+      .select('id')
+      .eq('owner_user_id', req.user.id)
+      .single();
+    if (!company) return res.status(404).json({ error: 'NOT_FOUND', message: 'No tienes empresa registrada' });
+
+    // Verificar si ya existe una sucursal principal
+    const { count: mainCount } = await supabase
+      .from('business_branches')
+      .select('*', { count: 'exact', head: true })
+      .eq('company_id', company.id)
+      .eq('is_main', true);
+
+    const isMain = mainCount === 0;
+
+    const { data, error } = await supabase
+      .from('business_branches')
+      .insert({
+        company_id: company.id,
+        name: name.trim(),
+        city: city.trim(),
+        address: address?.trim() || null,
+        phone: phone?.trim() || null,
+        is_main: isMain,
+        active: true,
+      })
+      .select()
+      .single();
+
+    if (error) return res.status(400).json({ error: error.code, message: error.message });
+
+    logAudit && logAudit({ action: 'branch_create', userId: req.user.id, companyId: company.id, branchId: data.id, ip: req.ip });
+    res.status(201).json({ branch: data });
+  } catch (err) {
+    console.error('[BUSINESS] branch create error:', err);
+    res.status(500).json({ error: 'SERVER_ERROR', message: err.message });
+  }
+});
+
+// PUT /api/business/my-company/branches/:branchId
+// Actualizar sucursal existente
+app.put('/api/business/my-company/branches/:branchId', auth, async (req, res) => {
+  try {
+    const { branchId } = req.params;
+    const { name, city, address, phone, active } = req.body;
+
+    const { data: company } = await supabase
+      .from('business_companies')
+      .select('id')
+      .eq('owner_user_id', req.user.id)
+      .single();
+    if (!company) return res.status(404).json({ error: 'NOT_FOUND', message: 'No tienes empresa registrada' });
+
+    // Verificar que la sucursal pertenece a la empresa
+    const { data: existing } = await supabase
+      .from('business_branches')
+      .select('id, is_main')
+      .eq('id', branchId)
+      .eq('company_id', company.id)
+      .single();
+    if (!existing) return res.status(404).json({ error: 'NOT_FOUND', message: 'Sucursal no encontrada' });
+
+    // No permitir desactivar la sucursal principal
+    if (existing.is_main && active === false) {
+      return res.status(400).json({ error: 'CANNOT_DEACTIVATE_MAIN', message: 'No puedes desactivar la sucursal principal' });
+    }
+
+    const updates = {};
+    if (name) updates.name = name.trim();
+    if (city) updates.city = city.trim();
+    if (address !== undefined) updates.address = address?.trim() || null;
+    if (phone !== undefined) updates.phone = phone?.trim() || null;
+    if (active !== undefined) updates.active = active;
+    updates.updated_at = new Date().toISOString();
+
+    const { data, error } = await supabase
+      .from('business_branches')
+      .update(updates)
+      .eq('id', branchId)
+      .select()
+      .single();
+
+    if (error) return res.status(400).json({ error: error.code, message: error.message });
+
+    logAudit && logAudit({ action: 'branch_update', userId: req.user.id, companyId: company.id, branchId, ip: req.ip });
+    res.json({ branch: data });
+  } catch (err) {
+    console.error('[BUSINESS] branch update error:', err);
+    res.status(500).json({ error: 'SERVER_ERROR', message: err.message });
+  }
+});
+
+// GET /api/business/directory/:id/contact
+// Obtener info de contacto para enviar mensaje desde directorio
+app.get('/api/business/directory/:id/contact', auth, async (req, res) => {
+  try {
+    const { id } = req.params;
+    const { data: company } = await supabase
+      .from('business_companies')
+      .select('id, trade_name, phone, email, owner_user_id, users(id, full_name, phone, avatar_url)')
+      .eq('id', id)
+      .eq('status', 'approved')
+      .eq('is_public', true)
+      .single();
+
+    if (!company) return res.status(404).json({ error: 'NOT_FOUND', message: 'Empresa no encontrada o no pública' });
+
+    res.json({
+      companyId: company.id,
+      tradeName: company.trade_name,
+      phone: company.phone,
+      email: company.email,
+      owner: company.users ? {
+        id: company.users.id,
+        name: company.users.full_name,
+        phone: company.users.phone,
+        avatar: company.users.avatar_url,
+      } : null,
+    });
+  } catch (err) {
+    console.error('[BUSINESS] contact info error:', err);
+    res.status(500).json({ error: 'SERVER_ERROR', message: err.message });
+  }
+});
+
+// GET /api/admin/business/applications/count
+// Contador de solicitudes pendientes para badge del panel admin
+app.get('/api/admin/business/applications/count', requireAdmin, async (req, res) => {
+  try {
+    const { count } = await supabase
+      .from('business_applications')
+      .select('*', { count: 'exact', head: true })
+      .eq('status', 'submitted');
+
+    res.json({ pending: count || 0 });
+  } catch (err) {
+    console.error('[ADMIN] applications count error:', err);
+    res.status(500).json({ error: 'SERVER_ERROR', message: err.message });
+  }
+});
+
+// ─────────────────────────────────────────────
+// BUSINESS PHASE 5 — CATÁLOGO, OPERACIONES, QR
+// ─────────────────────────────────────────────
+
+// GET /api/business/my-company/catalog
+// Lista los productos/servicios del catálogo de la empresa
+app.get('/api/business/my-company/catalog', auth, async (req, res) => {
+  try {
+    const { data: company } = await supabase
+      .from('business_companies')
+      .select('id')
+      .eq('owner_user_id', req.user.id)
+      .single();
+    if (!company) return res.status(404).json({ error: 'NOT_FOUND', message: 'No tienes empresa registrada' });
+
+    const { page = 1, limit = 20, category } = req.query;
+    const offset = (parseInt(page) - 1) * parseInt(limit);
+
+    let q = supabase
+      .from('business_catalog_items')
+      .select('*', { count: 'exact' })
+      .eq('company_id', company.id)
+      .order('created_at', { ascending: false })
+      .range(offset, offset + parseInt(limit) - 1);
+
+    if (category) q = q.eq('category', category);
+
+    const { data, count, error } = await q;
+    if (error) return res.status(400).json({ error: error.code, message: error.message });
+
+    res.json({ items: data || [], total: count || 0, page: parseInt(page), limit: parseInt(limit) });
+  } catch (err) {
+    console.error('[BUSINESS] catalog list error:', err);
+    res.status(500).json({ error: 'SERVER_ERROR', message: err.message });
+  }
+});
+
+// POST /api/business/my-company/catalog
+// Crear item del catálogo
+app.post('/api/business/my-company/catalog', auth, async (req, res) => {
+  try {
+    const { data: company } = await supabase
+      .from('business_companies')
+      .select('id')
+      .eq('owner_user_id', req.user.id)
+      .single();
+    if (!company) return res.status(404).json({ error: 'NOT_FOUND', message: 'No tienes empresa registrada' });
+
+    const { name, description, price, currency = 'XAF', category, image_url, available = true, unit } = req.body;
+    if (!name || !price) return res.status(400).json({ error: 'MISSING_FIELDS', message: 'Nombre y precio son obligatorios' });
+
+    const { data, error } = await supabase
+      .from('business_catalog_items')
+      .insert({
+        company_id: company.id,
+        name: name.trim(),
+        description: description?.trim() || null,
+        price: parseFloat(price),
+        currency,
+        category: category?.trim() || null,
+        image_url: image_url || null,
+        available,
+        unit: unit?.trim() || null,
+      })
+      .select()
+      .single();
+
+    if (error) return res.status(400).json({ error: error.code, message: error.message });
+
+    logAudit && logAudit({ action: 'catalog_create', userId: req.user.id, companyId: company.id, itemId: data.id, ip: req.ip });
+    res.status(201).json({ item: data });
+  } catch (err) {
+    console.error('[BUSINESS] catalog create error:', err);
+    res.status(500).json({ error: 'SERVER_ERROR', message: err.message });
+  }
+});
+
+// PUT /api/business/my-company/catalog/:itemId
+// Actualizar item del catálogo
+app.put('/api/business/my-company/catalog/:itemId', auth, async (req, res) => {
+  try {
+    const { itemId } = req.params;
+    const { data: company } = await supabase
+      .from('business_companies')
+      .select('id')
+      .eq('owner_user_id', req.user.id)
+      .single();
+    if (!company) return res.status(404).json({ error: 'NOT_FOUND', message: 'No tienes empresa registrada' });
+
+    const { data: existing } = await supabase
+      .from('business_catalog_items')
+      .select('id')
+      .eq('id', itemId)
+      .eq('company_id', company.id)
+      .single();
+    if (!existing) return res.status(404).json({ error: 'NOT_FOUND', message: 'Item no encontrado' });
+
+    const { name, description, price, currency, category, image_url, available, unit } = req.body;
+    const updates = { updated_at: new Date().toISOString() };
+    if (name !== undefined) updates.name = name.trim();
+    if (description !== undefined) updates.description = description?.trim() || null;
+    if (price !== undefined) updates.price = parseFloat(price);
+    if (currency !== undefined) updates.currency = currency;
+    if (category !== undefined) updates.category = category?.trim() || null;
+    if (image_url !== undefined) updates.image_url = image_url || null;
+    if (available !== undefined) updates.available = available;
+    if (unit !== undefined) updates.unit = unit?.trim() || null;
+
+    const { data, error } = await supabase
+      .from('business_catalog_items')
+      .update(updates)
+      .eq('id', itemId)
+      .select()
+      .single();
+
+    if (error) return res.status(400).json({ error: error.code, message: error.message });
+    res.json({ item: data });
+  } catch (err) {
+    console.error('[BUSINESS] catalog update error:', err);
+    res.status(500).json({ error: 'SERVER_ERROR', message: err.message });
+  }
+});
+
+// DELETE /api/business/my-company/catalog/:itemId
+// Eliminar item del catálogo
+app.delete('/api/business/my-company/catalog/:itemId', auth, async (req, res) => {
+  try {
+    const { itemId } = req.params;
+    const { data: company } = await supabase
+      .from('business_companies')
+      .select('id')
+      .eq('owner_user_id', req.user.id)
+      .single();
+    if (!company) return res.status(404).json({ error: 'NOT_FOUND', message: 'No tienes empresa registrada' });
+
+    const { error } = await supabase
+      .from('business_catalog_items')
+      .delete()
+      .eq('id', itemId)
+      .eq('company_id', company.id);
+
+    if (error) return res.status(400).json({ error: error.code, message: error.message });
+    res.json({ success: true });
+  } catch (err) {
+    console.error('[BUSINESS] catalog delete error:', err);
+    res.status(500).json({ error: 'SERVER_ERROR', message: err.message });
+  }
+});
+
+// GET /api/business/directory/:id/catalog
+// Catálogo público de una empresa (para clientes)
+app.get('/api/business/directory/:id/catalog', async (req, res) => {
+  try {
+    const { id } = req.params;
+    const { category } = req.query;
+
+    const { data: company } = await supabase
+      .from('business_companies')
+      .select('id, trade_name')
+      .eq('id', id)
+      .eq('status', 'approved')
+      .eq('is_public', true)
+      .single();
+    if (!company) return res.status(404).json({ error: 'NOT_FOUND', message: 'Empresa no encontrada' });
+
+    let q = supabase
+      .from('business_catalog_items')
+      .select('id, name, description, price, currency, category, image_url, available, unit')
+      .eq('company_id', company.id)
+      .eq('available', true)
+      .order('category', { ascending: true })
+      .order('name', { ascending: true });
+
+    if (category) q = q.eq('category', category);
+
+    const { data, error } = await q;
+    if (error) return res.status(400).json({ error: error.code, message: error.message });
+
+    res.json({ tradeName: company.trade_name, items: data || [] });
+  } catch (err) {
+    console.error('[BUSINESS] public catalog error:', err);
+    res.status(500).json({ error: 'SERVER_ERROR', message: err.message });
+  }
+});
+
+// GET /api/business/my-company/operations
+// Historial de operaciones de la empresa
+app.get('/api/business/my-company/operations', auth, async (req, res) => {
+  try {
+    const { data: company } = await supabase
+      .from('business_companies')
+      .select('id')
+      .eq('owner_user_id', req.user.id)
+      .single();
+    if (!company) return res.status(404).json({ error: 'NOT_FOUND', message: 'No tienes empresa registrada' });
+
+    const { page = 1, limit = 20, type, status, start_date, end_date } = req.query;
+    const offset = (parseInt(page) - 1) * parseInt(limit);
+
+    let q = supabase
+      .from('business_operations')
+      .select('*', { count: 'exact' })
+      .eq('company_id', company.id)
+      .order('created_at', { ascending: false })
+      .range(offset, offset + parseInt(limit) - 1);
+
+    if (type) q = q.eq('operation_type', type);
+    if (status) q = q.eq('status', status);
+    if (start_date) q = q.gte('created_at', start_date);
+    if (end_date) q = q.lte('created_at', end_date);
+
+    const { data, count, error } = await q;
+    if (error) return res.status(400).json({ error: error.code, message: error.message });
+
+    // Calcular totales del periodo
+    const { data: totals } = await supabase.rpc('business_operations_summary', {
+      p_company_id: company.id,
+      p_start: start_date || null,
+      p_end: end_date || null,
+    }).catch(() => ({ data: null }));
+
+    res.json({
+      operations: data || [],
+      total: count || 0,
+      page: parseInt(page),
+      limit: parseInt(limit),
+      summary: totals || { total_revenue: 0, total_count: 0 },
+    });
+  } catch (err) {
+    console.error('[BUSINESS] operations list error:', err);
+    res.status(500).json({ error: 'SERVER_ERROR', message: err.message });
+  }
+});
+
+// POST /api/business/my-company/operations
+// Registrar nueva operación manual
+app.post('/api/business/my-company/operations', auth, async (req, res) => {
+  try {
+    const { data: company } = await supabase
+      .from('business_companies')
+      .select('id')
+      .eq('owner_user_id', req.user.id)
+      .single();
+    if (!company) return res.status(404).json({ error: 'NOT_FOUND', message: 'No tienes empresa registrada' });
+
+    const { operation_type = 'sale', amount, currency = 'XAF', description, catalog_item_id, quantity = 1, customer_name, notes } = req.body;
+    if (!amount) return res.status(400).json({ error: 'MISSING_FIELDS', message: 'El importe es obligatorio' });
+
+    const { data, error } = await supabase
+      .from('business_operations')
+      .insert({
+        company_id: company.id,
+        operation_type,
+        amount: parseFloat(amount),
+        currency,
+        description: description?.trim() || null,
+        catalog_item_id: catalog_item_id || null,
+        quantity: parseInt(quantity),
+        customer_name: customer_name?.trim() || null,
+        notes: notes?.trim() || null,
+        status: 'completed',
+        created_by: req.user.id,
+      })
+      .select()
+      .single();
+
+    if (error) return res.status(400).json({ error: error.code, message: error.message });
+    res.status(201).json({ operation: data });
+  } catch (err) {
+    console.error('[BUSINESS] operation create error:', err);
+    res.status(500).json({ error: 'SERVER_ERROR', message: err.message });
+  }
+});
+
+// GET /api/business/my-company/qr
+// Genera datos para el QR de la empresa (deep link + metadatos)
+app.get('/api/business/my-company/qr', auth, async (req, res) => {
+  try {
+    const { data: company } = await supabase
+      .from('business_companies')
+      .select('id, trade_name, slug, category_id, logo_url, phone, email')
+      .eq('owner_user_id', req.user.id)
+      .single();
+    if (!company) return res.status(404).json({ error: 'NOT_FOUND', message: 'No tienes empresa registrada' });
+
+    const { data: category } = await supabase
+      .from('business_categories')
+      .select('name')
+      .eq('id', company.category_id)
+      .single();
+
+    const qrData = {
+      type: 'egchat_business',
+      version: 1,
+      companyId: company.id,
+      slug: company.slug,
+      tradeName: company.trade_name,
+      category: category?.name || null,
+      logo: company.logo_url,
+      deepLink: `egchat://business/company/${company.id}`,
+      webLink: `https://egchat-v2.vercel.app/business/company/${company.id}`,
+    };
+
+    res.json({ qrData, qrString: JSON.stringify(qrData) });
+  } catch (err) {
+    console.error('[BUSINESS] qr generate error:', err);
+    res.status(500).json({ error: 'SERVER_ERROR', message: err.message });
+  }
+});
+
+// GET /api/business/directory/:id/qr
+// QR público de una empresa
+app.get('/api/business/directory/:id/qr', async (req, res) => {
+  try {
+    const { id } = req.params;
+    const { data: company } = await supabase
+      .from('business_companies')
+      .select('id, trade_name, slug, logo_url, category_id')
+      .eq('id', id)
+      .eq('status', 'approved')
+      .eq('is_public', true)
+      .single();
+    if (!company) return res.status(404).json({ error: 'NOT_FOUND', message: 'Empresa no encontrada' });
+
+    const qrData = {
+      type: 'egchat_business',
+      version: 1,
+      companyId: company.id,
+      slug: company.slug,
+      tradeName: company.trade_name,
+      deepLink: `egchat://business/company/${company.id}`,
+      webLink: `https://egchat-v2.vercel.app/business/company/${company.id}`,
+    };
+
+    res.json({ qrData, qrString: JSON.stringify(qrData) });
+  } catch (err) {
+    console.error('[BUSINESS] public qr error:', err);
+    res.status(500).json({ error: 'SERVER_ERROR', message: err.message });
+  }
+});
+
+// ─────────────────────────────────────────────
+// BUSINESS PHASE 6 — SUCURSALES AVANZADAS
+// ─────────────────────────────────────────────
+
+// GET /api/business/my-company/branches
+// Lista sucursales de la propia empresa (ya existía en Phase 3; complementado aquí con horarios)
+// PUT /api/business/my-company/branches/:branchId/schedule
+// Guarda el horario semanal de una sucursal
+app.put('/api/business/my-company/branches/:branchId/schedule', auth, async (req, res) => {
+  try {
+    const { branchId } = req.params;
+    const { schedule } = req.body; // objeto: { mon: {open,close,closed}, ..., sun: ... }
+    if (!schedule || typeof schedule !== 'object') {
+      return res.status(400).json({ error: 'MISSING_FIELDS', message: 'schedule es obligatorio' });
+    }
+
+    const { data: company } = await supabase
+      .from('business_companies')
+      .select('id')
+      .eq('owner_user_id', req.user.id)
+      .single();
+    if (!company) return res.status(404).json({ error: 'NOT_FOUND', message: 'No tienes empresa registrada' });
+
+    const { data: branch } = await supabase
+      .from('business_branches')
+      .select('id')
+      .eq('id', branchId)
+      .eq('company_id', company.id)
+      .single();
+    if (!branch) return res.status(404).json({ error: 'NOT_FOUND', message: 'Sucursal no encontrada' });
+
+    // Upsert in business_branch_schedules
+    const days = ['mon', 'tue', 'wed', 'thu', 'fri', 'sat', 'sun'];
+    const rows = days.map((day) => ({
+      branch_id: branchId,
+      day_of_week: day,
+      open_time: schedule[day]?.open || null,
+      close_time: schedule[day]?.close || null,
+      is_closed: schedule[day]?.closed ?? false,
+    }));
+
+    const { error } = await supabase
+      .from('business_branch_schedules')
+      .upsert(rows, { onConflict: 'branch_id,day_of_week' });
+
+    if (error) return res.status(400).json({ error: error.code, message: error.message });
+    res.json({ success: true });
+  } catch (err) {
+    console.error('[BUSINESS] schedule update error:', err);
+    res.status(500).json({ error: 'SERVER_ERROR', message: err.message });
+  }
+});
+
+// GET /api/business/my-company/branches/:branchId/schedule
+// Obtiene el horario de una sucursal propia
+app.get('/api/business/my-company/branches/:branchId/schedule', auth, async (req, res) => {
+  try {
+    const { branchId } = req.params;
+    const { data: company } = await supabase
+      .from('business_companies')
+      .select('id')
+      .eq('owner_user_id', req.user.id)
+      .single();
+    if (!company) return res.status(404).json({ error: 'NOT_FOUND', message: 'No tienes empresa registrada' });
+
+    const { data, error } = await supabase
+      .from('business_branch_schedules')
+      .select('*')
+      .eq('branch_id', branchId);
+
+    if (error) return res.status(400).json({ error: error.code, message: error.message });
+    res.json({ schedule: data || [] });
+  } catch (err) {
+    res.status(500).json({ error: 'SERVER_ERROR', message: err.message });
+  }
+});
+
+// GET /api/business/directory/:companyId/branches
+// Sucursales públicas de una empresa del directorio
+app.get('/api/business/directory/:companyId/branches', async (req, res) => {
+  try {
+    const { companyId } = req.params;
+
+    const { data: company } = await supabase
+      .from('business_companies')
+      .select('id, trade_name')
+      .eq('id', companyId)
+      .eq('status', 'approved')
+      .eq('is_public', true)
+      .single();
+    if (!company) return res.status(404).json({ error: 'NOT_FOUND', message: 'Empresa no encontrada' });
+
+    const { data: branches, error } = await supabase
+      .from('business_branches')
+      .select(`
+        id, name, city, address, phone, is_main, active,
+        business_branch_schedules(day_of_week, open_time, close_time, is_closed)
+      `)
+      .eq('company_id', companyId)
+      .eq('active', true)
+      .order('is_main', { ascending: false })
+      .order('name', { ascending: true });
+
+    if (error) return res.status(400).json({ error: error.code, message: error.message });
+    res.json({ tradeName: company.trade_name, branches: branches || [] });
+  } catch (err) {
+    res.status(500).json({ error: 'SERVER_ERROR', message: err.message });
+  }
+});
+
+// GET /api/business/directory/:companyId/branches/:branchId
+// Detalle de una sucursal pública
+app.get('/api/business/directory/:companyId/branches/:branchId', async (req, res) => {
+  try {
+    const { companyId, branchId } = req.params;
+
+    const { data: company } = await supabase
+      .from('business_companies')
+      .select('id, trade_name')
+      .eq('id', companyId)
+      .eq('status', 'approved')
+      .eq('is_public', true)
+      .single();
+    if (!company) return res.status(404).json({ error: 'NOT_FOUND' });
+
+    const { data: branch, error } = await supabase
+      .from('business_branches')
+      .select(`
+        id, name, city, address, phone, is_main, active,
+        business_branch_schedules(day_of_week, open_time, close_time, is_closed)
+      `)
+      .eq('id', branchId)
+      .eq('company_id', companyId)
+      .eq('active', true)
+      .single();
+
+    if (error || !branch) return res.status(404).json({ error: 'NOT_FOUND', message: 'Sucursal no encontrada' });
+    res.json({ tradeName: company.trade_name, branch });
+  } catch (err) {
+    res.status(500).json({ error: 'SERVER_ERROR', message: err.message });
+  }
+});
+
+// ─────────────────────────────────────────────
+// BUSINESS PHASE 7 — EGPAY INTEGRACIÓN
+// ─────────────────────────────────────────────
+
+// POST /api/business/my-company/payment-request
+// El dueño genera una solicitud de cobro (un link/código que el cliente paga)
+app.post('/api/business/my-company/payment-request', auth, async (req, res) => {
+  try {
+    const { amount, currency = 'XAF', concept, reference } = req.body;
+    if (!amount || isNaN(parseFloat(amount)) || parseFloat(amount) <= 0) {
+      return res.status(400).json({ error: 'INVALID_AMOUNT', message: 'Importe inválido' });
+    }
+
+    const { data: company } = await supabase
+      .from('business_companies')
+      .select('id, trade_name, owner_user_id, status')
+      .eq('owner_user_id', req.user.id)
+      .single();
+    if (!company) return res.status(404).json({ error: 'NOT_FOUND', message: 'No tienes empresa registrada' });
+    if (company.status !== 'approved') {
+      return res.status(403).json({ error: 'NOT_APPROVED', message: 'Tu empresa no está aprobada aún' });
+    }
+
+    const requestId = require('crypto').randomUUID();
+    const { data, error } = await supabase
+      .from('business_payment_requests')
+      .insert({
+        id: requestId,
+        company_id: company.id,
+        owner_user_id: req.user.id,
+        amount: parseFloat(amount),
+        currency,
+        concept: concept?.trim() || `Pago a ${company.trade_name}`,
+        reference: reference?.trim() || null,
+        status: 'pending',
+        expires_at: new Date(Date.now() + 24 * 60 * 60 * 1000).toISOString(),
+      })
+      .select()
+      .single();
+
+    if (error) return res.status(400).json({ error: error.code, message: error.message });
+
+    res.status(201).json({
+      request: data,
+      deepLink: `egchat://business/pay/${requestId}`,
+      webLink: `https://egchat-v2.vercel.app/business/pay/${requestId}`,
+    });
+  } catch (err) {
+    console.error('[BUSINESS] payment request error:', err);
+    res.status(500).json({ error: 'SERVER_ERROR', message: err.message });
+  }
+});
+
+// GET /api/business/pay/:requestId
+// Obtener detalles de una solicitud de pago (pública, para el cliente que va a pagar)
+app.get('/api/business/pay/:requestId', auth, async (req, res) => {
+  try {
+    const { requestId } = req.params;
+    const { data, error } = await supabase
+      .from('business_payment_requests')
+      .select(`
+        id, amount, currency, concept, reference, status, expires_at, created_at,
+        business_companies(id, trade_name, logo_url, verified)
+      `)
+      .eq('id', requestId)
+      .single();
+
+    if (error || !data) return res.status(404).json({ error: 'NOT_FOUND', message: 'Solicitud no encontrada' });
+    if (data.status !== 'pending') return res.status(410).json({ error: 'ALREADY_PAID', message: 'Esta solicitud ya fue pagada o expiró', status: data.status });
+    if (new Date(data.expires_at) < new Date()) {
+      await supabase.from('business_payment_requests').update({ status: 'expired' }).eq('id', requestId);
+      return res.status(410).json({ error: 'EXPIRED', message: 'Esta solicitud de pago ha expirado' });
+    }
+
+    res.json({ paymentRequest: data });
+  } catch (err) {
+    res.status(500).json({ error: 'SERVER_ERROR', message: err.message });
+  }
+});
+
+// POST /api/business/pay/:requestId
+// El cliente ejecuta el pago desde su monedero al dueño de la empresa
+app.post('/api/business/pay/:requestId', auth, async (req, res) => {
+  try {
+    const { requestId } = req.params;
+
+    // Leer la solicitud
+    const { data: pr } = await supabase
+      .from('business_payment_requests')
+      .select('id, company_id, owner_user_id, amount, currency, concept, reference, status, expires_at')
+      .eq('id', requestId)
+      .single();
+
+    if (!pr) return res.status(404).json({ error: 'NOT_FOUND', message: 'Solicitud no encontrada' });
+    if (pr.status !== 'pending') return res.status(410).json({ error: 'ALREADY_PAID', message: 'Esta solicitud ya fue procesada', status: pr.status });
+    if (new Date(pr.expires_at) < new Date()) {
+      await supabase.from('business_payment_requests').update({ status: 'expired' }).eq('id', requestId);
+      return res.status(410).json({ error: 'EXPIRED', message: 'Esta solicitud de pago ha expirado' });
+    }
+    if (pr.owner_user_id === req.user.id) {
+      return res.status(400).json({ error: 'SELF_PAYMENT', message: 'No puedes pagarte a ti mismo' });
+    }
+
+    // Idempotency key: una sola vez por solicitud
+    const idempotencyKey = `biz-pay-${requestId}-${req.user.id}`;
+
+    // Ejecutar el p2p_send del cliente al dueño de la empresa
+    const result = await ledgerPostKind({
+      kind: 'p2p_send',
+      userId: req.user.id,
+      amount: pr.amount,
+      fee: 0,
+      counterpartyUserId: pr.owner_user_id,
+      key: idempotencyKey,
+      concept: pr.concept,
+      reference: pr.reference || `BIZ-${requestId.slice(0, 8)}`,
+    });
+
+    if (!result.ok) {
+      return res.status(result.code === 'INSUFFICIENT_BALANCE' ? 402 : 400).json({
+        error: result.code,
+        message: result.message,
+      });
+    }
+
+    // Marcar la solicitud como pagada
+    await supabase
+      .from('business_payment_requests')
+      .update({
+        status: 'paid',
+        paid_by_user_id: req.user.id,
+        paid_at: new Date().toISOString(),
+        journal_id: result.journal_id,
+      })
+      .eq('id', requestId);
+
+    // Registrar en business_operations
+    await supabase.from('business_operations').insert({
+      company_id: pr.company_id,
+      operation_type: 'sale',
+      amount: pr.amount,
+      currency: pr.currency,
+      description: pr.concept,
+      status: 'completed',
+      created_by: pr.owner_user_id,
+      notes: `Pago EGPay - journal ${result.journal_id}`,
+    }).then(() => {}).catch(() => {});
+
+    logAudit && logAudit({ action: 'business_payment', userId: req.user.id, companyId: pr.company_id, amount: pr.amount, journalId: result.journal_id, ip: req.ip });
+
+    res.json({
+      success: true,
+      journal_id: result.journal_id,
+      already_posted: result.already_posted,
+      amount: pr.amount,
+      currency: pr.currency,
+    });
+  } catch (err) {
+    console.error('[BUSINESS] pay error:', err);
+    res.status(500).json({ error: 'SERVER_ERROR', message: err.message });
+  }
+});
+
+// GET /api/business/my-company/payments
+// Historial de pagos recibidos por la empresa
+app.get('/api/business/my-company/payments', auth, async (req, res) => {
+  try {
+    const { data: company } = await supabase
+      .from('business_companies')
+      .select('id')
+      .eq('owner_user_id', req.user.id)
+      .single();
+    if (!company) return res.status(404).json({ error: 'NOT_FOUND', message: 'No tienes empresa registrada' });
+
+    const { page = 1, limit = 20 } = req.query;
+    const offset = (parseInt(page) - 1) * parseInt(limit);
+
+    const { data, count, error } = await supabase
+      .from('business_payment_requests')
+      .select(`
+        id, amount, currency, concept, reference, status, expires_at, created_at, paid_at,
+        users!paid_by_user_id(id, full_name, avatar_url)
+      `, { count: 'exact' })
+      .eq('company_id', company.id)
+      .order('created_at', { ascending: false })
+      .range(offset, offset + parseInt(limit) - 1);
+
+    if (error) return res.status(400).json({ error: error.code, message: error.message });
+
+    const totalPaid = (data || [])
+      .filter(p => p.status === 'paid')
+      .reduce((acc, p) => acc + p.amount, 0);
+
+    res.json({
+      payments: data || [],
+      total: count || 0,
+      totalPaid,
+      page: parseInt(page),
+      limit: parseInt(limit),
+    });
+  } catch (err) {
+    res.status(500).json({ error: 'SERVER_ERROR', message: err.message });
+  }
+});
+
+// GET /api/business/my-company/wallet
+// Saldo del monedero EGPay del dueño de la empresa
+app.get('/api/business/my-company/wallet', auth, async (req, res) => {
+  try {
+    const balance = await readWalletBalance(req.user.id);
+    res.json({ balance, currency: 'XAF' });
+  } catch (err) {
+    res.status(500).json({ error: 'SERVER_ERROR', message: err.message });
+  }
+});
+
 
 module.exports = app;
