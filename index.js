@@ -11,7 +11,6 @@ const crypto = require('crypto');
 const helmet = require('helmet');
 const rateLimit = require('express-rate-limit');
 const { createClient } = require('@supabase/supabase-js');
-const { crearSalasDeLlamada, MAX_PARTICIPANTES: MAX_LLAMADA_GRUPAL } = require('./callRooms');
 
 const app = express();
 const PORT = process.env.PORT || 5000;
@@ -119,9 +118,10 @@ const formatLocalChat = (chat) => {
 };
 
 // --- Supabase ---------------------------------------------------------
-const SUPABASE_URL = process.env.SUPABASE_URL || 'https://fqfxtjnfhvpggssbymdn.supabase.co';
-const SUPABASE_API_KEY = process.env.SUPABASE_SERVICE_KEY || process.env.SUPABASE_ANON_KEY || '';
-const supabase = createClient(SUPABASE_URL, SUPABASE_API_KEY);
+const supabase = createClient(
+  process.env.SUPABASE_URL || 'https://fqfxtjnfhvpggssbymdn.supabase.co',
+  process.env.SUPABASE_SERVICE_KEY || process.env.SUPABASE_ANON_KEY || ''
+);
 
 const allowedOrigins = (process.env.CORS_ALLOWED_ORIGINS || 'https://egchat-app.vercel.app,https://egchat-v2.vercel.app,http://localhost:5173,http://localhost:3001,http://localhost:3000,http://127.0.0.1:3001')
   .split(',')
@@ -139,12 +139,11 @@ const corsOptions = {
     if (/^http:\/\/(192\.168\.|10\.|172\.(1[6-9]|2\d|3[0-1])\.)\d{1,3}\.\d{1,3}(:\d+)?$/.test(origin)) return callback(null, true);
     // Permitir cualquier subdominio de vercel.app (egchat-v2, egchat-app, etc.)
     if (/^https:\/\/egchat.*\.vercel\.app$/.test(origin)) return callback(null, true);
-    if (/^https:\/\/.*\.netlify\.app$/.test(origin)) return callback(null, true);
     return callback(new Error('CORS policy: origin not allowed'));
   },
   credentials: true,
-  allowedHeaders: ['Content-Type', 'Authorization', 'Cache-Control', 'X-Auth-Token', 'x-admin-key'],
-  methods: ['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'OPTIONS'],
+  allowedHeaders: ['Content-Type', 'Authorization', 'Cache-Control', 'X-Auth-Token'],
+  methods: ['GET', 'POST', 'PUT', 'DELETE', 'OPTIONS'],
 };
 
 app.use(cors(corsOptions));
@@ -197,13 +196,7 @@ const decodeMojibakeRun = (run) => {
     let changed = false;
     while (index < chars.length) {
       const lead = bytes[index];
-      // Cuatro bytes: sin esta rama los emoji se quedaban doblemente
-      // codificados, porque su secuencia arranca en 0xF0..0xF4 y antes solo se
-      // reconocían tramos de 2 y 3.
-      const size = lead >= 0xC2 && lead <= 0xDF ? 2
-        : lead >= 0xE0 && lead <= 0xEF ? 3
-        : lead >= 0xF0 && lead <= 0xF4 ? 4
-        : 0;
+      const size = lead >= 0xC2 && lead <= 0xDF ? 2 : lead >= 0xE0 && lead <= 0xEF ? 3 : 0;
       if (size && index + size <= bytes.length) {
         let valid = true;
         for (let offset = 1; offset < size; offset++) {
@@ -230,12 +223,7 @@ const decodeMojibakeRun = (run) => {
 };
 
 const repairMojibake = (value) => {
-  // El prefiltro no podía mirar solo Â/Ã: un emoji mal codificado arranca en
-  // 0xF0 (su secuencia de continuaciones cae en 0x80..0xBF, así que nunca lleva
-  // Â ni Ã y el reparador lo saltaba). Se añade ese lead exacto y no el rango
-  // F0..F4, porque 0xF1 es la «ñ» y abrirlo corrompía texto legítimo como
-  // «España Nº 5» (Ñ + º decodifican como secuencia UTF-8 válida).
-  if (typeof value !== 'string' || !/[\u00C2\u00C3\u00F0]/.test(value)) return value;
+  if (typeof value !== 'string' || !/[\u00C2\u00C3]/.test(value)) return value;
   let out = '';
   let index = 0;
   while (index < value.length) {
@@ -275,45 +263,6 @@ const parseBearerToken = (header) => {
   return match ? match[1].trim() : '';
 };
 
-// Rutas exentas de la verificación de suspensión
-const SUSPENSION_EXEMPT_PREFIXES = [
-  '/api/auth/login',
-  '/api/auth/register',
-  '/api/auth/send-verification',
-  '/api/auth/verify-code',
-  '/api/auth/reset-password',
-  '/health',
-  '/api/admin/',
-  '/api/legal/',
-];
-const isSuspensionExempt = (path) =>
-  SUSPENSION_EXEMPT_PREFIXES.some((p) => path.startsWith(p));
-
-const checkSuspendedUser = async (req, res, next) => {
-  if (isSuspensionExempt(req.path) || isLocalUserId(req.user && req.user.id)) {
-    return next();
-  }
-  try {
-    const { data: dbUser } = await supabase
-      .from('users')
-      .select('is_suspended, suspension_reason, suspension_requirements')
-      .eq('id', req.user.id)
-      .maybeSingle();
-    if (dbUser && dbUser.is_suspended === true) {
-      return res.status(403).json({
-        code: 'ACCOUNT_SUSPENDED',
-        message: 'Tu cuenta ha sido inhabilitada.',
-        reason: dbUser.suspension_reason || null,
-        requirements: dbUser.suspension_requirements || [],
-        support_email: 'soporte@egchat.gq',
-      });
-    }
-  } catch {
-    // Si la consulta falla (ej. columna aún no existe), dejar pasar
-  }
-  return next();
-};
-
 const auth = (req, res, next) => {
   // Intentar obtener token de múltiples fuentes
   const authHeader = parseBearerToken(req.headers.authorization);
@@ -323,10 +272,10 @@ const auth = (req, res, next) => {
   if (!token) return res.status(401).json({ message: 'Token requerido' });
   try {
     req.user = verifyToken(token);
+    next();
   } catch {
-    return res.status(401).json({ message: 'Token inválido o expirado' });
+    res.status(401).json({ message: 'Token inválido o expirado' });
   }
-  return checkSuspendedUser(req, res, next);
 };
 
 const authFromQuery = (req, res, next) => {
@@ -338,10 +287,10 @@ const authFromQuery = (req, res, next) => {
   if (!token) return res.status(401).json({ message: 'Token requerido' });
   try {
     req.user = verifyToken(token);
+    next();
   } catch {
-    return res.status(401).json({ message: 'Token inválido o expirado' });
+    res.status(401).json({ message: 'Token inválido o expirado' });
   }
-  return checkSuspendedUser(req, res, next);
 };
 
 // Solo tokens emitidos por /auth/admin/login (type: 'admin').
@@ -399,9 +348,55 @@ const notifyCallPeer = async (callId, selfUserId, payload) => {
       .filter(Boolean).map((id) => String(id)))];
     emitToUsers(users, payload);
     sendVoipSignalToUsers(users, callId, payload.type, payload.reason).catch(() => {});
+    // PushKit despierta y silencia los iPhone, pero Android no recibe PushKit.
+    // Mandar la misma señal data-only a sus tokens FCM para que el receptor
+    // nativo retire una notificación que sigue timbrando aunque el proceso JS
+    // esté dormido. SSE/polling continúan siendo la fuente de estado para una
+    // app que ya está activa.
+    sendAndroidCallSignalToUsers(users, callId, payload.type, payload.reason).catch(() => {});
   } catch (e) {
     console.warn('[call/notify-peer]', e.message);
   }
+};
+
+/** Envía solo señales terminales de llamada a dispositivos Android por FCM.
+ * No se reutiliza sendPushToUser: esa función incluye banners/APNs para
+ * mensajes normales y duplicaría avisos en iOS, que ya se resuelven por VoIP.
+ */
+const sendAndroidCallSignalToUsers = async (userIds, callId, type, reason) => {
+  if (!['call_answered', 'call_ended'].includes(type)) return;
+  const ids = [...new Set((userIds || []).filter(Boolean).map(String))];
+  if (!ids.length) return;
+
+  const { data: tokens, error } = await supabase
+    .from('expo_push_tokens')
+    .select('token')
+    .in('user_id', ids)
+    .eq('platform', 'android')
+    .eq('token_type', 'fcm')
+    .neq('is_active', false);
+  if (error || !tokens?.length) return;
+
+  const messaging = getFirebaseMessaging();
+  if (!messaging) {
+    console.warn('[call/fcm-signal] FCM no está configurado; Android dependerá de SSE/polling');
+    return;
+  }
+
+  const status = type === 'call_answered'
+    ? 'answered'
+    : (['rejected', 'cancelled', 'missed'].includes(String(reason || '')) ? String(reason) : 'ended');
+  const data = {
+    notificationType: type,
+    callId: String(callId),
+    status,
+    reason: String(reason || status),
+  };
+  await Promise.allSettled(tokens.map(({ token }) => messaging.send({
+    token,
+    data,
+    android: { priority: 'high', ttl: 120000 },
+  })));
 };
 
 const adminResetKey = process.env.ADMIN_RESET_KEY || null;
@@ -473,154 +468,14 @@ app.post('/api/admin/users/update-version', async (req, res) => {
   }
 });
 
-// ════════════════════════════════════════════════════════════════════
-// EL TELEFONO ES LA IDENTIDAD DE LA CUENTA
-// Guardarlo sin canonicar convierte '555570323' y '+240555570323' en dos
-// usuarios distintos, cada uno con su monedero y sus chats.
-// ════════════════════════════════════════════════════════════════════
-const PHONE_PAIS = '240';
-
-// Ventanas de digitos nacionales (despues del prefijo, sin el 0 de tráfico)
-// por cada pais que la app ofrece en el selector. Son los planes de numeracion
-// vigentes; donde el plan de verdad varia (Alemania, Italia, China, Argentina)
-// la ventana es amplia, y donde es cerrado (Espana, Mexico, Ghana) no se
-// admitsen ni uno de mas. Solo se exige en las altas: la resolucion de cuentas
-// viejas sigue siendo tolerante para no dejar fuera a nadie.
-const PHONE_PLANES = {
-  '240': [9, 9],   // Guinea Ecuatorial: moviles 2/5, fijos 3
-  '237': [9, 9],   // Camerun: 8 a 9 digitos desde 2014
-  '241': [7, 8],   // Gabon
-  '242': [8, 9],   // Congo-Brazzaville
-  '236': [8, 8],   // Republica Centroafricana
-  '235': [8, 8],   // Chad
-  '244': [9, 9],   // Angola
-  '243': [7, 10],  // RD Congo: el plan esta mal documentado
-  '234': [10, 10], // Nigeria
-  '221': [9, 9],   // Senegal
-  '225': [8, 10],  // Costa de Marfil: paso de 8 a 10 en 2021
-  '254': [9, 9],   // Kenia
-  '233': [9, 9],   // Ghana: cerrado en 2010
-  '27': [9, 9],    // Sudafrica
-  '212': [8, 9],   // Marruecos
-  '34': [9, 9],    // Espana
-  '33': [9, 9],    // Francia
-  '44': [9, 10],   // Reino Unido
-  '49': [6, 13],   // Alemania: el largo varia por indicativo
-  '39': [6, 12],   // Italia
-  '351': [9, 9],   // Portugal
-  '1': [10, 10],   // EE UU y Canada (NANP)
-  '55': [10, 11],  // Brasil
-  '52': [10, 10],  // Mexico
-  '57': [10, 10],  // Colombia
-  '54': [10, 11],  // Argentina
-  '58': [10, 10],  // Venezuela
-  '86': [10, 11],  // China
-};
-const PHONE_PREFIJOS = Object.keys(PHONE_PLANES).sort((a, b) => b.length - a.length);
-
-const toE164 = (phone) => {
-  const digits = String(phone || '').replace(/\D/g, '').replace(/^0+/, '');
-  if (!digits) return '';
-  if (digits.length === 8 || digits.length === 9) return `+${PHONE_PAIS}${digits}`;
-  // Cero de red por delante del numero nacional guineecuatorial: no es parte del
-  // numero, asi que '+240 0555570323' es la misma cuenta que '+240555570323'.
-  // El orden de estas ramas es el mismo que el de public.phone_key en la base.
-  if (digits.startsWith(`${PHONE_PAIS}0`)) return `+${PHONE_PAIS}${digits.slice(PHONE_PAIS.length).replace(/^0+/, '')}`;
-  if ((digits.length === 11 || digits.length === 12) && digits.startsWith(PHONE_PAIS)) return `+${digits}`;
-  return `+${digits}`;
-};
-
-// Devuelve el prefijo y los digitos nacionales que ve el servidor, o el motivo
-// por el que el numero no es de un pais que la app ofrece.
-const desglosarTelefono = (phone) => {
-  const raw = String(phone || '').trim();
-  const digits = raw.replace(/\D/g, '').replace(/^0+/, '');
-  if (!digits) return { motivo: 'El telefono no tiene digitos' };
-  if (!raw.startsWith('+')) return { prefijo: PHONE_PAIS, nacional: digits };
-  const prefijo = PHONE_PREFIJOS.find((p) => digits.startsWith(p));
-  if (!prefijo) return { motivo: 'El prefijo no esta entre los paises disponibles en la app' };
-  const nacional = digits.slice(prefijo.length);
-  // En Guinea Ecuatorial el 0 inicial es prefijo de red, no parte del numero:
-  // '+240 0555570323' y '+240555570323' son la misma cuenta. En los paises donde
-  // el 0 si es parte del numero (Gabon, Costa de Marfil) no se toca.
-  if (prefijo === PHONE_PAIS) return { prefijo, nacional: nacional.replace(/^0+/, '') };
-  return { prefijo, nacional };
-};
-
-// El candado del alta: ni numeros inventados ni prefijos que la app no ofrece.
-const telefonoValido = (phone) => {
-  const partes = desglosarTelefono(phone);
-  if (partes.motivo) return partes;
-  const ventana = PHONE_PLANES[partes.prefijo];
-  const n = partes.nacional.length;
-  if (n < ventana[0] || n > ventana[1]) {
-    return {
-      ok: false,
-      motivo: ventana[0] === ventana[1]
-        ? `Los numeros de +${partes.prefijo} tienen ${ventana[0]} digitos`
-        : `Los numeros de +${partes.prefijo} tienen entre ${ventana[0]} y ${ventana[1]} digitos`,
-    };
-  }
-  return { ok: true, prefijo: partes.prefijo, nacional: partes.nacional };
-};
-
-// Formas en las que el mismo numero marcado puede estar guardado.
-const phoneCandidates = (phone) => {
-  const raw = String(phone || '').trim();
-  const digits = raw.replace(/\D/g, '').replace(/^0+/, '');
-  const formas = [toE164(raw), raw, digits, `+${digits}`];
-  if (digits.length === 8 || digits.length === 9) formas.push(`${PHONE_PAIS}${digits}`);
-  // '+240…' tambien tiene que encontrar la fila guardada sin prefijo ('555570323');
-  // si no, registrarse con el prefijo completo crea una cuenta hermana.
-  if (digits.startsWith(PHONE_PAIS) && (digits.length === 11 || digits.length === 12)) {
-    formas.push(digits.slice(PHONE_PAIS.length));
-  }
-  // Y la forma con el 0 de red dentro del nacional ('+240 0555570323'): es el
-  // mismo numero que la canonica sin el, y sin esta forma quien lo marco asi se
-  // queda fuera de su propia cuenta.
-  if (digits.startsWith(PHONE_PAIS)) {
-    const nacional = digits.slice(PHONE_PAIS.length);
-    if (nacional.startsWith('0') && nacional.length >= 8 && nacional.length <= 10) {
-      const limpia = nacional.replace(/^0+/, '');
-      formas.push(`+${PHONE_PAIS}${limpia}`, limpia);
-    }
-  }
-  return Array.from(new Set(formas.filter(Boolean)));
-};
-
-// Prefiere la fila canonica. Si hay varias y ninguna es canonica no elige:
-// en auth una cuenta ambigua cuesta menos que un acceso equivocado.
-// El limite va por encima de las formas que produce phoneCandidates: si se
-// rellenara, un numero con 5 filas dejaria de verse ambiguo y se elegiria a ciegas.
-const phoneRowLimit = (phone) => Math.max(6, phoneCandidates(phone).length + 2);
-
-const findAuthUserByPhone = async (phone, columns = '*') => {
-  const candidates = phoneCandidates(phone);
-  if (!candidates.length) return { user: null, ambiguous: false };
-  const { data, error } = await supabase
-    .from('users')
-    .select(columns)
-    .in('phone', candidates)
-    .limit(phoneRowLimit(phone));
-  if (error) return { user: null, ambiguous: false };
-  const filas = data || [];
-  const canonica = toE164(phone);
-  const elegido = filas.find((u) => u.phone === canonica) || (filas.length === 1 ? filas[0] : null);
-  return { user: elegido || null, ambiguous: !elegido && filas.length > 1 };
-};
-
-const AMBIGUO_MENSAJE = 'Ese numero tiene varias cuentas. Entra con el formato completo +240…';
-
 // Reset contraseña por admin
 app.post('/api/admin/reset-password', async (req, res) => {
   const key = req.headers['x-admin-key'] || req.body?.adminKey;
   if (!isAdminKeyValid(key)) return res.status(403).json({ message: 'No autorizado' });
   const { phone, newPassword } = req.body;
   if (!phone || !newPassword) return res.status(400).json({ message: 'phone y newPassword requeridos' });
-  const { user: objetivo, ambiguous } = await findAuthUserByPhone(phone);
-  if (!objetivo) return res.status(404).json({ message: ambiguous ? AMBIGUO_MENSAJE : 'Usuario no encontrado' });
   const hashed = await bcrypt.hash(newPassword, 10);
-  const { data, error } = await supabase.from('users').update({ password_hash: hashed }).eq('id', objetivo.id).select('id, phone, full_name').single();
+  const { data, error } = await supabase.from('users').update({ password_hash: hashed }).eq('phone', phone).select('id, phone, full_name').single();
   if (error || !data) return res.status(404).json({ message: 'Usuario no encontrado', error: error?.message });
   res.json({ message: 'Contrasena reseteada', user: data });
 });
@@ -637,13 +492,11 @@ app.post('/api/emergency/reset-pw', authLimiter, async (req, res) => {
   if (!phone || !newPassword) return res.status(400).json({ message: 'phone y newPassword requeridos' });
   if (String(newPassword).length < 8) return res.status(400).json({ message: 'La contraseña debe tener al menos 8 caracteres' });
   try {
-    const { user: objetivo, ambiguous } = await findAuthUserByPhone(phone);
-    if (!objetivo) return res.status(404).json({ message: ambiguous ? AMBIGUO_MENSAJE : 'Usuario no encontrado' });
     const hashed = await bcrypt.hash(newPassword, 10);
     const { data, error } = await supabase
       .from('users')
       .update({ password_hash: hashed })
-      .eq('id', objetivo.id)
+      .eq('phone', phone)
       .select('id, phone, full_name')
       .single();
     if (error || !data) return res.status(404).json({ message: 'Usuario no encontrado', error: error?.message });
@@ -749,37 +602,24 @@ app.post('/api/auth/register', authLimiter, async (req, res) => {
       return res.status(400).json({ message: 'phone, password y full_name son requeridos' });
 
     const profileAvatar = avatar_url || null;
-    const plan = telefonoValido(phone);
-    if (!plan.ok) return res.status(400).json({ message: plan.motivo });
-    const phoneCanonico = `+${plan.prefijo}${plan.nacional}`;
 
-    // Verificar si ya existe, en cualquiera de las formas en que este numero
-    // pueda estar guardado: si no, el registro crea una cuenta hermana.
-    const { user: existing, ambiguous } = await findAuthUserByPhone(phone);
-    if (existing || ambiguous) {
-      return res.status(409).json({ message: ambiguous ? AMBIGUO_MENSAJE : 'El teléfono ya está registrado' });
-    }
+    // Verificar si ya existe
+    const { data: existing } = await supabase
+      .from('users').select('id').eq('phone', phone).maybeSingle();
+    if (existing) return res.status(409).json({ message: 'El teléfono ya está registrado' });
 
     const hashed = await bcrypt.hash(password, 10);
     const { data: user, error } = await supabase
       .from('users')
-      .insert({ phone: phoneCanonico, full_name, password_hash: hashed, avatar_url: profileAvatar })
+      .insert({ phone, full_name, password_hash: hashed, avatar_url: profileAvatar })
       .select('id, phone, full_name, avatar_url')
       .single();
 
-    // Dos registros concurrentes del mismo numero pasan los dos la comprobacion
-    // anterior; el indice unico es el que decide, y aqui se traduce a 409 en
-    // lugar de un 500 con el mensaje crudo de Postgres.
-    if (error && error.code === '23505') {
-      return res.status(409).json({ message: 'El teléfono ya está registrado' });
-    }
     if (error) throw error;
 
     // Monedero nuevo a cero: el saldo de bienvenida de las pruebas se abona con
-    // su asiento, y la contrapartida es SYS-DISCREPANCY, no SYS-CASH: esos 5.000
-    // los pone la casa, no un cliente que los haya depositado, y afirmar caja
-    // sin extracto seria inventar un activo. Antes se insertaba el saldo a pelo
-    // y el libro mayor no tenia ni idea de de donde salian.
+    // su asiento (SYS-CASH paga, el cliente cobra). Antes se insertaba el saldo
+    // a pelo y el libro mayor no tenía ni idea de de dónde salían esos 5.000.
     try {
       const { error: walletError } = await supabase.from('wallets').insert({
         user_id: user.id,
@@ -789,7 +629,7 @@ app.post('/api/auth/register', authLimiter, async (req, res) => {
       if (!walletError && WALLET_SANDBOX) {
         await creditWallet(user.id, 5000, {
           operation: 'saldo_inicial',
-          account: 'SYS-DISCREPANCY',
+          account: 'SYS-CASH',
           concept: 'Saldo de bienvenida (modo pruebas)',
           key: `OPENING-${user.id}`,
           reference: `OPENING:${user.id}`,
@@ -797,7 +637,7 @@ app.post('/api/auth/register', authLimiter, async (req, res) => {
       }
     } catch {}
 
-    const token = jwt.sign({ id: user.id, phone: user.phone }, JWT_SECRET, { expiresIn: '30d' });
+    const token = jwt.sign({ id: user.id, phone }, JWT_SECRET, { expiresIn: '30d' });
     res.status(201).json({ token, user: { ...user, app_version: APP_VERSION } });
   } catch (e) {
     console.error('Register error:', e);
@@ -809,8 +649,8 @@ app.post('/api/auth/check-phone', authLimiter, async (req, res) => {
   try {
     const { phone } = req.body;
     if (!phone) return res.json({ exists: false });
-    const { user, ambiguous } = await findAuthUserByPhone(phone);
-    res.json({ exists: Boolean(user) || ambiguous });
+    const { data } = await supabase.from('users').select('id').eq('phone', phone).maybeSingle();
+    res.json({ exists: !!data });
   } catch {
     res.json({ exists: false }); // En caso de error, dejar continuar
   }
@@ -822,27 +662,15 @@ app.post('/api/auth/login', authLimiter, async (req, res) => {
     if (!phone || !password)
       return res.status(400).json({ message: 'phone y password son requeridos' });
 
-    // La contraseña es la que decide entre las filas del mismo numero: si no,
-    // el dueno de una cuenta guardada sin prefijo se quedara fuera aunque la
-    // sepa, y el prefijo +240 podria abrir la cuenta de otro pais. Entra la
-    // unica que casa; si casan varias (mismas claves en dos cuentas), la
-    // canonica. Ninguna = 401 sin delatar cuantas hay.
-    const { data: filas } = await supabase
-      .from('users').select('*').in('phone', phoneCandidates(phone)).limit(phoneRowLimit(phone));
-    const casan = [];
-    for (const candidato of filas || []) {
-      if (candidato.password_hash && await bcrypt.compare(password, candidato.password_hash)) {
-        casan.push(candidato);
-      }
-    }
-    const canonica = toE164(phone);
-    const user = casan.length === 0
-      ? null
-      : (casan.find((u) => u.phone === canonica) || (casan.length === 1 ? casan[0] : null));
+    const { data: user, error } = await supabase
+      .from('users').select('*').eq('phone', phone).maybeSingle();
 
-    if (!user) {
+    if (error || !user) {
       return res.status(401).json({ message: 'Credenciales incorrectas' });
     }
+
+    const ok = await bcrypt.compare(password, user.password_hash);
+    if (!ok) return res.status(401).json({ message: 'Credenciales incorrectas' });
 
     // Después de comprobar la contraseña, no antes: si se rechazara antes del
     // bcrypt el 401 diría «esta sí existe», y el borrado es lógico, no público.
@@ -855,7 +683,7 @@ app.post('/api/auth/login', authLimiter, async (req, res) => {
       await supabase.from('users').update({ last_login: new Date().toISOString() }).eq('id', user.id);
     } catch {}
 
-    const token = jwt.sign({ id: user.id, phone: user.phone }, JWT_SECRET, { expiresIn: '30d' });
+    const token = jwt.sign({ id: user.id, phone }, JWT_SECRET, { expiresIn: '30d' });
     res.json({ token, user: { id: user.id, phone: user.phone, full_name: user.full_name, avatar_url: user.avatar_url, app_version: user.app_version || APP_VERSION } });
   } catch (e) {
     console.error('Login error:', e);
@@ -869,55 +697,17 @@ app.get('/api/auth/me', auth, async (req, res) => {
     return res.json(user);
   }
   const { data: user } = await supabase
-    .from('users').select('id, phone, full_name, avatar_url, banner_url, created_at').eq('id', req.user.id).single();
+    .from('users').select('id, phone, full_name, avatar_url, created_at').eq('id', req.user.id).single();
   if (!user) return res.status(404).json({ message: 'Usuario no encontrado' });
   // Marcar como online
   supabase.from('users').update({ online_status: true, last_seen: new Date().toISOString() }).eq('id', req.user.id).then(() => {});
   res.json({ ...user, app_version: APP_VERSION });
 });
 
-// ── Rol y permisos del usuario ───────────────────────────────────
-// users.role es la unica fuente: no existe tabla de roles ni de permisos.
-// Las claves son exactamente las que consulta el cliente (useRole.ts y las
-// pantallas del area de negocio), ninguna inventada.
-const ROLE_PERMISSIONS = {
-  user:        ['chat.send'],
-  official:    ['chat.send', 'chat.broadcast', 'business.view_stats', 'services.view_orders'],
-  business:    ['chat.send', 'chat.broadcast', 'business.view_stats', 'services.view_orders', 'wallet.view'],
-  merchant:    ['chat.send', 'services.view_orders', 'wallet.view'],
-  moderator:   ['chat.send', 'chat.broadcast', 'business.view_stats', 'services.view_orders', 'wallet.view'],
-  admin:       ['chat.send', 'chat.broadcast', 'business.view_stats', 'services.view_orders', 'wallet.view', 'provider.operator', 'provider.director', 'admin.users'],
-  super_admin: ['chat.send', 'chat.broadcast', 'business.view_stats', 'services.view_orders', 'wallet.view', 'provider.operator', 'provider.director', 'admin.users'],
-};
-
-// is_verified no tiene columna propia en users: se deriva del rol.
-app.get('/api/me/role', auth, async (req, res) => {
-  const minimo = { role: 'user', permissions: ROLE_PERMISSIONS.user, is_verified: false };
-  try {
-    const { data, error } = await supabase
-      .from('users').select('role').eq('id', req.user.id).maybeSingle();
-    // error = la migracion de users.role todavia no esta aplicada; !data = usuario borrado.
-    if (error || !data) return res.json(minimo);
-    const role = ROLE_PERMISSIONS[data.role] ? data.role : 'user';
-    res.json({ role, permissions: ROLE_PERMISSIONS[role], is_verified: role !== 'user' });
-  } catch {
-    res.json(minimo);
-  }
-});
-
 // Heartbeat — el cliente llama esto cada 30s para mantenerse "online"
 app.post('/api/auth/heartbeat', auth, async (req, res) => {
   if (!String(req.user.id || '').startsWith('local-')) {
-    // Se espera la escritura: si responde antes de guardar, el latido se pierde
-    // cuando el proceso se recicla y la persona aparece desconectada.
-    try {
-      await supabase
-        .from('users')
-        .update({ online_status: true, last_seen: new Date().toISOString() })
-        .eq('id', req.user.id);
-    } catch (e) {
-      console.warn('heartbeat:', e.message);
-    }
+    supabase.from('users').update({ online_status: true, last_seen: new Date().toISOString() }).eq('id', req.user.id).then(() => {});
   }
   res.json({ ok: true });
 });
@@ -1045,17 +835,12 @@ app.post('/api/feedback', auth, async (req, res) => {
 
 app.put('/api/auth/profile', auth, async (req, res) => {
   try {
-    const { full_name, avatar_url, banner_url } = req.body;
-    const cambios = {};
-    if (full_name !== undefined) cambios.full_name = full_name;
-    if (avatar_url !== undefined) cambios.avatar_url = avatar_url;
-    if (banner_url !== undefined) cambios.banner_url = banner_url;
-    if (!Object.keys(cambios).length) return res.status(400).json({ message: 'Nada que actualizar' });
+    const { full_name, avatar_url } = req.body;
     const { data: user, error } = await supabase
       .from('users')
-      .update(cambios)
+      .update({ full_name, avatar_url })
       .eq('id', req.user.id)
-      .select('id, phone, full_name, avatar_url, banner_url')
+      .select('id, phone, full_name, avatar_url')
       .single();
     if (error) throw error;
     res.json(user);
@@ -1345,20 +1130,6 @@ app.delete('/api/auth/delete-account', auth, async (req, res) => {
       return res.json({ ok: true, message: 'Cuenta eliminada' });
     }
 
-    // No se cierra una cuenta con un djangue vivo: hay que liquidar y salir antes
-    // para no dejar cuotas ni pozo pendientes. Se tolera que falte el esquema.
-    const { data: djMembresias, error: djMembErr } = await supabase
-      .from('djangue_members')
-      .select('group_id, djangue_groups(status)')
-      .eq('user_id', req.user.id)
-      .neq('status', 'removed');
-    if (!djMembErr && (djMembresias || []).some(m => m.djangue_groups && m.djangue_groups.status !== 'archived')) {
-      return res.status(409).json({
-        message: 'Tienes un djangue activo. Liquida y sal de él antes de eliminar la cuenta.',
-        code: 'DJANGUE_ACTIVE',
-      });
-    }
-
     // El saldo es la guarda real: una cuenta con dinero no se cierra, porque el
     // asiento que lo respalda se quedaría huérfano. Se lee la fila, no se crea
     // monedero si no existe (getWallet lo alta).
@@ -1512,17 +1283,12 @@ const resetCodes = new Map();
 
 app.post('/api/auth/send-verification', authLimiter, async (req, res) => {
   try {
-    let { phone } = req.body;
+    const { phone } = req.body;
     if (!phone) return res.status(400).json({ message: 'Teléfono requerido' });
-    // La clave del codigo y el destino del SMS van en forma canonica: si no,
-    // quien se registro sin el +240 no puede recuperar su cuenta.
-    phone = toE164(phone) || phone;
 
     // Verificar que el usuario existe
-    const { user, ambiguous } = await findAuthUserByPhone(phone);
-    if (!user) {
-      return res.status(ambiguous ? 409 : 404).json({ message: ambiguous ? AMBIGUO_MENSAJE : 'No existe ninguna cuenta con ese número' });
-    }
+    const { data: user } = await supabase.from('users').select('id').eq('phone', phone).maybeSingle();
+    if (!user) return res.status(404).json({ message: 'No existe ninguna cuenta con ese número' });
 
     // Generar código de 6 dígitos
     const code = String(Math.floor(100000 + Math.random() * 900000));
@@ -1561,9 +1327,8 @@ app.post('/api/auth/send-verification', authLimiter, async (req, res) => {
 
 app.post('/api/auth/verify-code', authLimiter, async (req, res) => {
   try {
-    let { phone, code } = req.body;
+    const { phone, code } = req.body;
     if (!phone || !code) return res.status(400).json({ message: 'Teléfono y código requeridos' });
-    phone = toE164(phone) || phone;
 
     const entry = resetCodes.get(phone);
     if (!entry) return res.status(400).json({ verified: false, message: 'No hay código activo para este número' });
@@ -1581,10 +1346,9 @@ app.post('/api/auth/verify-code', authLimiter, async (req, res) => {
 
 app.post('/api/auth/reset-password', authLimiter, async (req, res) => {
   try {
-    let { phone, code, newPassword } = req.body;
+    const { phone, code, newPassword } = req.body;
     if (!phone || !code || !newPassword) return res.status(400).json({ message: 'Faltan datos' });
     if (newPassword.length < 6) return res.status(400).json({ message: 'La contraseña debe tener al menos 6 caracteres' });
-    phone = toE164(phone) || phone;
 
     // Verificar código
     const entry = resetCodes.get(phone);
@@ -1595,13 +1359,9 @@ app.post('/api/auth/reset-password', authLimiter, async (req, res) => {
     }
     if (entry.code !== String(code)) return res.status(400).json({ message: 'Código incorrecto' });
 
-    // Actualizar contraseña. Por id: el numero puede estar guardado en su forma
-    // antigua ('555570323') y un update por el canonico no tocaba ninguna fila,
-    // devolviendo «Contraseña actualizada» sin haberla actualizado.
-    const { user } = await findAuthUserByPhone(phone);
-    if (!user) return res.status(404).json({ message: 'No existe ninguna cuenta con ese número' });
+    // Actualizar contraseña
     const hash = await bcrypt.hash(newPassword, 10);
-    const { error } = await supabase.from('users').update({ password_hash: hash }).eq('id', user.id);
+    const { error } = await supabase.from('users').update({ password_hash: hash }).eq('phone', phone);
     if (error) throw error;
 
     resetCodes.delete(phone); // invalidar código usado
@@ -1655,15 +1415,6 @@ const getChatParticipants = async (chatId) => {
       users: u,
     };
   });
-};
-
-// Una tabla auxiliar que la instalación no tiene no es un fallo de la operación:
-// PostgREST lo avisa con PGRST205 y «Could not find the table», y el motor con
-// 42P01. Las dos formas significan lo mismo.
-const tablaAuxiliarAusente = (error) => {
-  if (!error) return false;
-  return /PGRST20\d|42P01|Could not find the table|does not exist/i
-    .test(`${error.code || ''} ${error.message || ''}`);
 };
 
 // Obtener todos los chats del usuario
@@ -1740,41 +1491,6 @@ app.get('/api/chats', auth, async (req, res) => {
       return acc;
     }, {});
 
-    // Foto del djangue: si el grupo no tiene foto propia, manda el logo que
-    // se subio al abrir el djangue. Se busca por chat vinculado y, si el
-    // vinculo falta, por el nombre "💰 Nombre" con el que se crea el chat.
-    const logoDjangue = {};
-    const chatsSinFoto = chats.filter(c => (c.type || 'private') === 'group' && !c.avatar_url);
-    if (chatsSinFoto.length) {
-      try {
-        const { data: ligados } = await supabase
-          .from('djangue_groups')
-          .select('chat_group_id, logo_url')
-          .in('chat_group_id', chatsSinFoto.map(c => c.id));
-        (ligados || []).forEach(g => {
-          if (g.chat_group_id && g.logo_url) logoDjangue[String(g.chat_group_id)] = g.logo_url;
-        });
-
-        const sinVinculo = chatsSinFoto.filter(c =>
-          !logoDjangue[String(c.id)] && String(c.name || '').startsWith('💰'));
-        if (sinVinculo.length) {
-          const nombres = [...new Set(sinVinculo.map(c => String(c.name).replace(/^💰\s*/, '')))];
-          const { data: porNombre } = await supabase
-            .from('djangue_groups')
-            .select('name, logo_url')
-            .in('name', nombres);
-          const logoPorNombre = {};
-          (porNombre || []).forEach(g => { if (g.name && g.logo_url) logoPorNombre[g.name] = g.logo_url; });
-          sinVinculo.forEach(c => {
-            const n = String(c.name || '').replace(/^💰\s*/, '');
-            if (logoPorNombre[n]) logoDjangue[String(c.id)] = logoPorNombre[n];
-          });
-        }
-      } catch (e) {
-        console.warn('[CHATS] logo del djangue:', e.message);
-      }
-    }
-
     // No leídos reales por chat: el servidor los acumula al entrar cada mensaje
     const unreadByChat = {};
     (rawParticipants || []).forEach(p => {
@@ -1787,15 +1503,13 @@ app.get('/api/chats', auth, async (req, res) => {
       id: chat.id,
       type: chat.type || 'private',
       name: chat.name,
-      avatar_url: chat.avatar_url || logoDjangue[String(chat.id)] || null,
+      avatar_url: chat.avatar_url || null,
       description: chat.description || null,
       created_by: chat.created_by || null,
       participants: participantsByChat[chat.id] || [],
       last_message: lastMessageByChat[chat.id] || null,
       updated_at: chat.updated_at,
-      unread_count: unreadByChat[chat.id] ?? 0,
-      broadcast_mode: !!chat.broadcast_mode,
-      ephemeral_seconds: Number(chat.ephemeral_seconds || 0)
+      unread_count: unreadByChat[chat.id] ?? 0
     }));
 
     res.json(result);
@@ -1829,20 +1543,9 @@ app.get('/api/chats/:chatId/messages', auth, async (req, res) => {
 
     if (!part) return res.status(403).json({ message: 'No tienes acceso a este chat' });
 
-    // El plazo de autodestruccion vive en el chat: se aplica al leer, asi que
-    // vale para todos y no solo para el que lo configuro en su telefono.
-    // select('*') y no la columna suelta: si el codigo sale antes que el SQL,
-    // la pantalla de mensajes no se queda vacia esperando la migracion.
-    const { data: chatEfimero } = await supabase
-      .from('chats')
-      .select('*')
-      .eq('id', chatId)
-      .maybeSingle();
-    const segundosEfimeros = Number(chatEfimero?.ephemeral_seconds || 0);
-
     const { data: messages } = await supabase
       .from('messages')
-      .select('*')
+      .select('id, text, type, created_at, sender_id, status, reply_to, file_url')
       .eq('chat_id', chatId)
       .order('created_at', { ascending: false })
       .range(from, from + limit - 1);
@@ -1854,12 +1557,7 @@ app.get('/api/chats/:chatId/messages', auth, async (req, res) => {
       .eq('user_id', req.user.id);
 
     const deletedIds = new Set((deletions || []).map((d) => d.message_id));
-    const limiteEfimero = segundosEfimeros > 0 ? Date.now() - segundosEfimeros * 1000 : null;
-    const filtered = (messages || []).filter(m => {
-      if (deletedIds.has(m.id)) return false;
-      if (limiteEfimero && new Date(m.created_at).getTime() < limiteEfimero) return false;
-      return true;
-    });
+    const filtered = (messages || []).filter(m => !deletedIds.has(m.id));
 
     // Obtener info de senders en consulta separada (más robusto que FK join)
     const senderIds = [...new Set(filtered.map(m => m.sender_id).filter(Boolean))];
@@ -1874,7 +1572,6 @@ app.get('/api/chats/:chatId/messages', auth, async (req, res) => {
       const senderUser = sendersById[String(m.sender_id)] || {};
       return {
         ...m,
-        edited: !!m.edited_at,
         sender: senderUser?.id ? {
           id: senderUser.id,
           full_name: senderUser.full_name || '',
@@ -1890,6 +1587,10 @@ app.get('/api/chats/:chatId/messages', auth, async (req, res) => {
   }
 });
 // Enviar mensaje
+// La seguridad de UGC se aplica en servidor, además de los controles de la app.
+const OBJECTIONABLE_TEXT = /\b(matarte|te voy a matar|amenaza de muerte|violaci[oó]n|pornograf[ií]a infantil|child porn|nudes? de menor|hate speech)\b/i;
+const hasObjectionableText = (value) => typeof value === 'string' && OBJECTIONABLE_TEXT.test(value);
+
 app.post('/api/chats/:chatId/messages', auth, async (req, res) => {
   try {
     const { chatId } = req.params;
@@ -1923,11 +1624,16 @@ app.post('/api/chats/:chatId/messages', auth, async (req, res) => {
       .from('chat_participants').select('chat_id').eq('chat_id', chatId).eq('user_id', req.user.id).single();
     if (!part) return res.status(403).json({ message: 'Sin acceso' });
 
-    // Modo difusion: en un grupo broadcast solo escriben los administradores
-    const { data: chatCfg } = await supabase
-      .from('chats').select('broadcast_mode').eq('id', chatId).maybeSingle();
-    if (chatCfg && chatCfg.broadcast_mode && !(await esAdminDeChat(chatId, req.user.id))) {
-      return res.status(403).json({ message: 'Solo los administradores pueden escribir en este grupo' });
+    if (hasObjectionableText(text)) {
+      return res.status(422).json({ message: 'Este mensaje infringe las normas de comunidad y no se ha enviado.' });
+    }
+    const { data: chatParticipants } = await supabase.from('chat_participants').select('user_id').eq('chat_id', chatId);
+    const otherIds = (chatParticipants || []).map(p => String(p.user_id)).filter(id => id !== String(req.user.id));
+    if (otherIds.length === 1) {
+      const otherId = otherIds[0];
+      const { data: blocks } = await supabase.from('user_blocks').select('id')
+        .or(`and(blocker_id.eq.${req.user.id},blocked_user_id.eq.${otherId}),and(blocker_id.eq.${otherId},blocked_user_id.eq.${req.user.id})`).limit(1);
+      if (blocks?.length) return res.status(403).json({ message: 'No puedes enviar mensajes a un usuario bloqueado.' });
     }
 
     const seleccion = 'id, text, type, created_at, sender_id, status, file_url';
@@ -1996,7 +1702,6 @@ app.post('/api/chats/:chatId/messages', auth, async (req, res) => {
       const msgType = message.type || 'text';
       const bodyText = msgType === 'text'
         ? (message.text || 'Nuevo mensaje')
-        : msgType === 'call' ? (message.text || 'Llamada')
         : msgType === 'image' ? '📷 Foto'
         : msgType === 'audio' ? '🎵 Mensaje de voz'
         : msgType === 'video' ? '🎥 Video'
@@ -2007,11 +1712,12 @@ app.post('/api/chats/:chatId/messages', auth, async (req, res) => {
         body: bodyText,
         icon: senderData?.avatar_url || '/favicon.svg',
         tag: `chat-${chatId}`,
-        // El cliente abre la conversación y el mensaje exacto del aviso.
+        // El cliente web y el móvil usan estos IDs para abrir el mensaje que
+        // originó la notificación, no solo la lista general de chats.
         url: `/?chatId=${encodeURIComponent(chatId)}&messageId=${encodeURIComponent(message.id)}`,
         chatId,
         messageId: message.id,
-        // Compatibilidad con consumidores que esperan snake_case.
+        // Compatibilidad con consumidores que esperan nombres snake_case.
         chat_id: chatId,
         message_id: message.id,
         notificationType: 'message',
@@ -2042,6 +1748,97 @@ app.post('/api/chats/:chatId/messages', auth, async (req, res) => {
     console.error('Send message error:', e.message);
     res.status(500).json({ message: e.message });
   }
+});
+
+// Casos abiertos se revisan operativamente dentro de 24 horas.
+app.post('/api/chats/:chatId/reports', auth, async (req, res) => {
+  try {
+    const { chatId } = req.params;
+    const { reason, details = '', message_id = null, reported_user_id = null } = req.body || {};
+    const allowed = new Set(['spam', 'inappropriate', 'scam', 'harassment', 'other']);
+    if (!allowed.has(reason)) return res.status(400).json({ message: 'Motivo de denuncia no válido.' });
+    const { data: participant } = await supabase.from('chat_participants').select('chat_id').eq('chat_id', chatId).eq('user_id', req.user.id).maybeSingle();
+    if (!participant) return res.status(403).json({ message: 'Sin acceso al chat.' });
+    const report = { chat_id: chatId, reporter_id: req.user.id, reported_user_id, message_id, details: String(details).slice(0, 1000), reason, status: 'open' };
+    let { data, error } = await supabase.from('chat_reports').insert(report).select().single();
+    if (error && /column.*(reported_user_id|message_id|details)/i.test(String(error.message))) ({ data, error } = await supabase.from('chat_reports').insert({ chat_id: chatId, reporter_id: req.user.id, reason, status: 'open' }).select().single());
+    if (error) throw error;
+    console.warn('[REPORT] id=%s reason=%s reported_user_id=%s', data?.id, data?.reason, data?.reported_user_id);
+    res.status(201).json({ ok: true, report: data });
+  } catch (e) { console.error('Create chat report error:', e.message); res.status(500).json({ message: 'No se pudo enviar la denuncia.' }); }
+});
+
+app.post('/api/users/:userId/report', auth, async (req, res) => {
+  try {
+    const { userId } = req.params;
+    const { reason, details = '' } = req.body || {};
+    const allowed = new Set(['spam', 'inappropriate', 'scam', 'harassment', 'other', 'comportamiento_inapropiado']);
+    if (!allowed.has(reason)) return res.status(400).json({ message: 'Motivo de denuncia no válido.' });
+    if (!userId || userId === req.user.id) return res.status(400).json({ message: 'Usuario no válido.' });
+    const { data, error } = await supabase.from('chat_reports').insert({
+      chat_id: null,
+      reporter_id: req.user.id,
+      reported_user_id: userId,
+      reason,
+      details: String(details).slice(0, 1000),
+      status: 'open',
+    }).select('id, reason, reported_user_id').single();
+    if (error) throw error;
+    console.warn('[REPORT] id=%s reason=%s reported_user_id=%s', data?.id, data?.reason, data?.reported_user_id);
+    res.status(201).json({ ok: true });
+  } catch (e) { console.error('Create user report error:', e.message); res.status(500).json({ message: 'No se pudo enviar la denuncia.' }); }
+});
+
+// Panel de admin — listado y moderación de reportes
+app.get('/api/admin/reports', async (req, res) => {
+  const key = req.headers['x-admin-key'] || req.query.key;
+  if (!isAdminKeyValid(key)) return res.status(403).json({ message: 'Acceso no autorizado.' });
+  try {
+    const { data, error } = await supabase
+      .from('chat_reports')
+      .select('id, status, reason, details, reporter_id, reported_user_id, chat_id, created_at')
+      .order('created_at', { ascending: false });
+    if (error) throw error;
+    res.json(data || []);
+  } catch (e) { console.error('Admin reports list error:', e.message); res.status(500).json({ message: 'No se pudieron cargar los reportes.' }); }
+});
+
+app.patch('/api/admin/reports/:reportId', async (req, res) => {
+  const key = req.headers['x-admin-key'] || req.body?.adminKey;
+  if (!isAdminKeyValid(key)) return res.status(403).json({ message: 'Acceso no autorizado.' });
+  const { reportId } = req.params;
+  const { status } = req.body || {};
+  const allowedStatuses = ['reviewing', 'resolved', 'dismissed'];
+  if (!allowedStatuses.includes(status)) return res.status(400).json({ message: `Estado no válido. Valores permitidos: ${allowedStatuses.join(', ')}.` });
+  try {
+    const { data, error } = await supabase
+      .from('chat_reports')
+      .update({ status })
+      .eq('id', reportId)
+      .select('id, status')
+      .single();
+    if (error) throw error;
+    res.json({ ok: true, report: data });
+  } catch (e) { console.error('Admin patch report error:', e.message); res.status(500).json({ message: 'No se pudo actualizar el reporte.' }); }
+});
+
+app.post('/api/users/block', auth, async (req, res) => {
+  try {
+    const blockedUserId = String(req.body?.blocked_user_id || '');
+    if (!blockedUserId || blockedUserId === String(req.user.id)) return res.status(400).json({ message: 'Usuario no válido.' });
+    const { error } = await supabase.from('user_blocks').upsert({ blocker_id: req.user.id, blocked_user_id: blockedUserId }, { onConflict: 'blocker_id,blocked_user_id' });
+    if (error) throw error;
+    res.json({ ok: true });
+  } catch { res.status(500).json({ message: 'No se pudo bloquear al usuario.' }); }
+});
+app.delete('/api/users/block/:userId', auth, async (req, res) => {
+  try { const { error } = await supabase.from('user_blocks').delete().eq('blocker_id', req.user.id).eq('blocked_user_id', req.params.userId); if (error) throw error; res.json({ ok: true }); }
+  catch { res.status(500).json({ message: 'No se pudo desbloquear al usuario.' }); }
+});
+app.get('/api/users/blocked', auth, async (req, res) => {
+  const { data, error } = await supabase.from('user_blocks').select('blocked_user_id').eq('blocker_id', req.user.id);
+  if (error) return res.status(500).json({ message: 'No se pudieron cargar los bloqueos.' });
+  res.json(data || []);
 });
 
 // Crear chat privado
@@ -2189,6 +1986,7 @@ app.post('/api/chats/group', auth, async (req, res) => {
         type: 'group',
         name,
         avatar_url,
+        participants: participants.map(p => ({ user_id: p.id })),
         created_by: req.user.id,
         created_at: new Date().toISOString(),
         updated_at: new Date().toISOString()
@@ -2198,22 +1996,12 @@ app.post('/api/chats/group', auth, async (req, res) => {
 
     if (createError) throw createError;
 
-    // Insertar participantes en chat_participants para que aparezca en getChats.
-    // El creador entra como admin: antes todos entraban sin rol y el grupo
-    // recien creado se quedaba sin administrador en la base.
-    const idsUnicos = [...new Set(participant_ids.map(String))];
-    const participantRows = idsUnicos.map(uid => ({
+    // Insertar participantes en chat_participants para que aparezca en getChats
+    const participantRows = participant_ids.map(uid => ({
       chat_id: chat.id,
       user_id: uid,
-      role: String(uid) === String(req.user.id) ? 'admin' : 'member',
     }));
-    const { error: partError } = await supabase.from('chat_participants').insert(participantRows);
-    if (partError) {
-      // Sin participantes el grupo no aparece en ninguna lista: mejor no
-      // dejar el chat huerfano que devolver un 201 de algo inservible.
-      await supabase.from('chats').delete().eq('id', chat.id);
-      throw partError;
-    }
+    await supabase.from('chat_participants').insert(participantRows);
 
     // Formatear respuesta
     const formattedChat = {
@@ -2238,21 +2026,25 @@ app.post('/api/chats/:chatId/avatar', auth, async (req, res) => {
     const { chatId } = req.params;
     const { base64, mimeType = 'image/jpeg' } = req.body;
 
-    if (typeof base64 !== 'string' || !base64) return res.status(400).json({ message: 'base64 requerido' });
+    if (!base64) return res.status(400).json({ message: 'base64 requerido' });
 
-    // Solo quien puede editar la info (admin o permiso edit_info='all') cambia la foto
-    if (!(await puedeEditarInfoChat(chatId, req.user.id))) {
-      return res.status(403).json({ message: 'No tienes permiso para cambiar la foto del grupo' });
-    }
+    // Verificar acceso
+    const { data: part } = await supabase
+      .from('chat_participants')
+      .select('id')
+      .eq('chat_id', chatId)
+      .eq('user_id', req.user.id)
+      .single();
+    if (!part) return res.status(403).json({ message: 'Sin acceso' });
 
+    // Convertir base64 a buffer
     const base64Data = base64.replace(/^data:image\/\w+;base64,/, '');
     const buffer = Buffer.from(base64Data, 'base64');
-    if (!buffer.length) return res.status(400).json({ message: 'Imagen inválida' });
-    if (buffer.length > 8 * 1024 * 1024) return res.status(413).json({ message: 'Imagen demasiado grande' });
-    const ext = (String(mimeType).split('/')[1] || 'jpg').replace(/[^a-z0-9]/gi, '').slice(0, 5) || 'jpg';
+    const ext = mimeType.split('/')[1] || 'jpg';
     const fileName = `group-avatars/${chatId}-${Date.now()}.${ext}`;
 
-    const { error: uploadError } = await supabase.storage
+    // Subir a Supabase Storage (bucket: avatars)
+    const { data: uploadData, error: uploadError } = await supabase.storage
       .from('avatars')
       .upload(fileName, buffer, {
         contentType: mimeType,
@@ -2260,104 +2052,32 @@ app.post('/api/chats/:chatId/avatar', auth, async (req, res) => {
       });
 
     if (uploadError) {
-      return res.status(502).json({ message: 'No se pudo subir la foto. Inténtalo de nuevo.' });
+      // Si falla Storage, guardar el base64 directamente en la BD como fallback
+      const { data: updated } = await supabase
+        .from('chats')
+        .update({ avatar_url: base64, updated_at: new Date().toISOString() })
+        .eq('id', chatId)
+        .select('avatar_url')
+        .single();
+      return res.json({ avatar_url: updated?.avatar_url || base64 });
     }
 
+    // Obtener URL pública
     const { data: publicData } = supabase.storage
       .from('avatars')
       .getPublicUrl(fileName);
 
-    const publicUrl = publicData?.publicUrl;
-    if (!publicUrl) {
-      return res.status(502).json({ message: 'No se pudo obtener la URL pública de la foto.' });
-    }
+    const publicUrl = publicData?.publicUrl || '';
 
-    const { error } = await supabase
+    // Actualizar en la BD
+    await supabase
       .from('chats')
       .update({ avatar_url: publicUrl, updated_at: new Date().toISOString() })
       .eq('id', chatId);
-    if (error) throw error;
 
     res.json({ avatar_url: publicUrl });
   } catch (e) {
     console.error('Upload group avatar error:', e);
-    res.status(500).json({ message: e.message });
-  }
-});
-
-// Portada del grupo: la imagen ancha que se ve detras de la foto del perfil.
-app.post('/api/chats/:chatId/cover', auth, async (req, res) => {
-  try {
-    const { chatId } = req.params;
-    const { base64, mimeType = 'image/jpeg' } = req.body || {};
-
-    if (!base64) return res.status(400).json({ message: 'base64 requerido' });
-
-    if (!(await puedeEditarInfoChat(chatId, req.user.id))) {
-      return res.status(403).json({ message: 'No tienes permiso para cambiar la portada del grupo' });
-    }
-
-    const buffer = Buffer.from(String(base64).replace(/^data:image\/\w+;base64,/, ''), 'base64');
-    if (!buffer.length) return res.status(400).json({ message: 'Imagen inválida' });
-    if (buffer.length > 8 * 1024 * 1024) return res.status(413).json({ message: 'Imagen demasiado grande' });
-
-    const ext = (String(mimeType).split('/')[1] || 'jpg').replace(/[^a-z0-9]/gi, '').slice(0, 5) || 'jpg';
-    const fileName = `group-covers/${chatId}-${Date.now()}.${ext}`;
-
-    const { error: uploadError } = await supabase.storage
-      .from('avatars')
-      .upload(fileName, buffer, { contentType: mimeType, upsert: true });
-    if (uploadError) {
-      return res.status(502).json({ message: 'No se pudo subir la portada. Inténtalo de nuevo.' });
-    }
-    const { data: publicData } = supabase.storage.from('avatars').getPublicUrl(fileName);
-    const publicUrl = publicData?.publicUrl;
-    if (!publicUrl) {
-      return res.status(502).json({ message: 'No se pudo obtener la URL pública de la portada.' });
-    }
-
-    const { error } = await supabase
-      .from('chats')
-      .update({ cover_url: publicUrl, updated_at: new Date().toISOString() })
-      .eq('id', chatId);
-
-    if (error) {
-      if (/cover_url/.test(String(error.message || ''))) {
-        return res.status(503).json({ message: 'Falta la columna chats.cover_url' });
-      }
-      throw error;
-    }
-
-    res.json({ cover_url: publicUrl });
-  } catch (e) {
-    console.error('Upload group cover error:', e);
-    res.status(500).json({ message: e.message });
-  }
-});
-
-app.delete('/api/chats/:chatId/cover', auth, async (req, res) => {
-  try {
-    const { chatId } = req.params;
-
-    if (!(await puedeEditarInfoChat(chatId, req.user.id))) {
-      return res.status(403).json({ message: 'No tienes permiso para cambiar la portada del grupo' });
-    }
-
-    const { error } = await supabase
-      .from('chats')
-      .update({ cover_url: null, updated_at: new Date().toISOString() })
-      .eq('id', chatId);
-
-    if (error) {
-      if (/cover_url/.test(String(error.message || ''))) {
-        return res.status(503).json({ message: 'Falta la columna chats.cover_url' });
-      }
-      throw error;
-    }
-
-    res.json({ cover_url: null });
-  } catch (e) {
-    console.error('Delete group cover error:', e);
     res.status(500).json({ message: e.message });
   }
 });
@@ -2389,9 +2109,6 @@ app.put('/api/chats/:chatId', auth, async (req, res) => {
 
     if (!chat) return res.status(404).json({ message: 'Chat no encontrado' });
     if (chat.type !== 'group') return res.status(400).json({ message: 'Solo se pueden editar grupos' });
-    if (avatar_url !== undefined && avatar_url !== null && avatar_url !== '' && !isPublicGroupImageUrl(avatar_url)) {
-      return res.status(400).json({ message: 'La imagen del grupo debe ser una URL pública' });
-    }
 
     // Construir objeto de actualización
     const updates = { updated_at: new Date().toISOString() };
@@ -2418,54 +2135,6 @@ app.put('/api/chats/:chatId', auth, async (req, res) => {
   }
 });
 
-// Borra un chat privado de raíz: sus mensajes, sus participantes y el propio
-// chat. La app ofrece esta acción como irreversible («se eliminará el chat,
-// todos los mensajes y el contacto asociado»), así que no basta con sacarlo de
-// la lista local. En grupos la misma llamada la usa la app para dos intenciones
-// distintas —«salir del grupo» y «eliminar grupo»— sin distinguirlas, así que
-// aquí decide el chat: solo el creador lo destruye; para los demás es una salida
-// y los mensajes del resto se conservan. `message_reads` cae por clave foránea,
-// pero se borra a mano también por si la instalación no tiene la clave puesta.
-app.delete('/api/chats/:chatId', auth, async (req, res) => {
-  try {
-    const { chatId } = req.params;
-    const { data: chat } = await supabase
-      .from('chats').select('id, type, created_by').eq('id', chatId).maybeSingle();
-    if (!chat) return res.status(404).json({ message: 'Chat no encontrado' });
-
-    // Privados: borrado permanente. Grupos: permanente por defecto (el creador
-    // borra; el resto liquida/sale dentro de la funcion). Djangue queda guarded.
-    const esPrivado = chat.type !== 'group';
-    const flag = req.query.permanent ?? req.body?.permanent;
-    const permanente = esPrivado ? true : (flag === undefined ? true : String(flag) === 'true' || flag === true);
-
-    let otroUsuario = null;
-    if (esPrivado) {
-      const { data: otros } = await supabase
-        .from('chat_participants').select('user_id').eq('chat_id', chatId).neq('user_id', req.user.id);
-      otroUsuario = otros?.[0]?.user_id || null;
-    }
-
-    const { data: resultado, error } = await supabase.rpc('chat_safe_delete', {
-      p_chat_id: chatId, p_user_id: req.user.id, p_permanent: permanente,
-    });
-    if (error) return djRpcFail(res, error);
-
-    if (esPrivado && resultado?.deleted && otroUsuario) {
-      const { error: errorContacto } = await supabase
-        .from('contacts').delete().eq('user_id', req.user.id).eq('contact_user_id', otroUsuario);
-      if (errorContacto) console.warn('Delete chat: el contacto asociado no se pudo borrar:', errorContacto.message);
-    }
-
-    if (resultado?.deleted) return res.json({ message: 'Chat eliminado', deleted: true, permanent: true });
-    if (resultado?.archived) return res.json({ message: 'Djangue archivado', deleted: true, archived: true });
-    return res.json({ message: 'Has salido del grupo', left: true, settlement: resultado?.settlement || null });
-  } catch (e) {
-    console.error('Delete chat error:', e);
-    res.status(500).json({ message: e.message });
-  }
-});
-
 // ════════════════════════════════════════════════════════════════════
 // Obtener participantes de un grupo
 // ════════════════════════════════════════════════════════════════════
@@ -2483,19 +2152,14 @@ app.get('/api/chats/:chatId/participants', auth, async (req, res) => {
 
     if (!myPart) return res.status(403).json({ message: 'No tienes acceso a este chat' });
 
-    // Obtener IDs de participantes con su rol real
+    // Obtener IDs de participantes
     const { data: parts, error: partsError } = await supabase
       .from('chat_participants')
-      .select('user_id, role')
+      .select('user_id')
       .eq('chat_id', chatId);
 
     if (partsError) throw partsError;
     if (!parts || parts.length === 0) return res.json([]);
-
-    // El creador del grupo siempre es administrador aunque su fila diga lo contrario
-    const { data: chatRow } = await supabase
-      .from('chats').select('created_by').eq('id', chatId).maybeSingle();
-    const creadorId = chatRow && chatRow.created_by ? String(chatRow.created_by) : null;
 
     // Obtener info completa de usuarios en consulta separada (más robusto que FK join)
     const userIds = parts.map(p => p.user_id);
@@ -2546,10 +2210,9 @@ app.get('/api/chats/:chatId/participants', auth, async (req, res) => {
         full_name: u.full_name || '',
         phone: u.phone || '',
         avatar_url: u.avatar_url || '',
-        online_status: oculta ? false : estaEnLineaAhora(u.last_seen),
+        online_status: oculta ? false : (u.online_status || false),
         last_seen: oculta ? null : (u.last_seen || null),
-        role: p.role === 'admin' || (creadorId && uid === creadorId) ? 'admin' : 'member',
-        is_creator: !!creadorId && uid === creadorId,
+        role: uid === yoId ? 'admin' : 'member',
       };
     });
 
@@ -2924,51 +2587,60 @@ app.delete('/api/messages/:messageId', auth, async (req, res) => {
 // CONTACTOS - GESTIÁƒâ€œN COMPLETA
 // ════════════════════════════════════════════════════════════════════
 
-const phoneLookupCandidates = (phone = '') => {
-  const trimmed = String(phone || '').trim();
-  const digits = trimmed.replace(/\D/g, '');
-  const candidates = new Set([trimmed]);
-  if (digits) {
-    candidates.add(digits);
-    candidates.add(`+${digits}`);
-    if (digits.startsWith('240')) {
-      candidates.add(digits.slice(3));
-      candidates.add(`+${digits.slice(3)}`);
-    } else {
-      candidates.add(`240${digits}`);
-      candidates.add(`+240${digits}`);
-    }
-    if (digits.length > 9) {
-      const last9 = digits.slice(-9);
-      candidates.add(last9);
-      candidates.add(`240${last9}`);
-      candidates.add(`+240${last9}`);
-    }
+const PHONE_SYNC_MAX = 200;
+const PHONE_LOOKUP_CHUNK = 150;
+
+// Comparar sufijos confunde teléfonos de países distintos.
+const canonicalPhone = (phone = '') => {
+  if (typeof phone !== 'string') return null;
+  const value = phone.trim();
+  if (!value || !/^[+\d\s().-]{7,32}$/.test(value)) return null;
+  const compact = value.replace(/[\s().-]/g, '');
+  let e164;
+  if (compact.startsWith('+')) e164 = compact;
+  else if (compact.startsWith('00')) e164 = `+${compact.slice(2)}`;
+  else if (/^240[1-9]\d{8}$/.test(compact)) e164 = `+${compact}`;
+  else if (/^0?[1-9]\d{8}$/.test(compact)) e164 = `+240${compact.replace(/^0/, '')}`;
+  else return null;
+  return /^\+[1-9]\d{6,14}$/.test(e164) ? e164 : null;
+};
+
+// Formas equivalentes en las que pudo guardarse ese E.164 en users.phone.
+const storedPhoneVariants = (e164) => {
+  const digits = e164.slice(1);
+  const variants = new Set([e164, `00${digits}`]);
+  if (/^240[1-9]\d{8}$/.test(digits)) {
+    variants.add(digits);
+    variants.add(digits.slice(3));
+    variants.add(`0${digits.slice(3)}`);
   }
-  return Array.from(candidates).filter(Boolean);
+  return Array.from(variants);
+};
+
+const findUsersByPhones = async (phones) => {
+  const wanted = new Set(phones.map(p => canonicalPhone(p)).filter(Boolean));
+  if (wanted.size === 0) return [];
+  const variants = Array.from(new Set(Array.from(wanted).flatMap(storedPhoneVariants)));
+  const found = [];
+  for (let i = 0; i < variants.length; i += PHONE_LOOKUP_CHUNK) {
+    const chunk = variants.slice(i, i + PHONE_LOOKUP_CHUNK);
+    const columns = 'id, phone, full_name, avatar_url';
+    const { data, error } = await supabase
+      .from('users').select(columns).in('phone', chunk).is('deleted_at', null);
+    if (error) throw error;
+    (data || []).forEach(u => {
+      const canonical = canonicalPhone(u.phone);
+      if (canonical && wanted.has(canonical)) found.push({ ...u, canonical_phone: canonical });
+    });
+  }
+  return found;
 };
 
 async function findUserByPhone(phone) {
-  const candidates = phoneLookupCandidates(phone);
-  if (!candidates.length) return null;
-  const { data: exact } = await supabase
-    .from('users')
-    .select('id, phone, full_name, avatar_url')
-    .in('phone', candidates)
-    .limit(1);
-  if (exact?.[0]) return exact[0];
-
-  const digits = String(phone || '').replace(/\D/g, '');
-  const suffixes = [digits, digits.slice(-9), digits.slice(-8)].filter(v => v && v.length >= 6);
-  for (const suffix of suffixes) {
-    const { data } = await supabase
-      .from('users')
-      .select('id, phone, full_name, avatar_url')
-      .ilike('phone', `%${suffix}`)
-      .limit(1);
-    if (data?.[0]) return data[0];
-  }
-  return null;
+  const e164 = canonicalPhone(phone);
+  if (!e164) return null;
+  const rows = await findUsersByPhones([e164]);
+  return rows[0] || null;
 }
 
 // Obtener todos los contactos del usuario
@@ -2989,10 +2661,11 @@ app.get('/api/contacts', auth, async (req, res) => {
 
     // Obtener datos de usuarios por separado
     const userIds = contacts.map(c => c.contact_user_id).filter(Boolean);
-    const { data: users } = await supabase
+    const { data: users, error: usersError } = await supabase
       .from('users')
       .select('id, phone, full_name, avatar_url')
       .in('id', userIds);
+    if (usersError) throw usersError;
 
     const usersMap = (users || []).reduce((acc, u) => { acc[u.id] = u; return acc; }, {});
 
@@ -3015,20 +2688,68 @@ app.get('/api/contacts', auth, async (req, res) => {
   }
 });
 
+// El descubrimiento no crea contactos; el cliente solicita cada alta.
+app.post('/api/contacts/sync', auth, async (req, res) => {
+  try {
+    const raw = req.body?.phones;
+    if (!Array.isArray(raw)) {
+      return res.status(400).json({ message: 'phones debe ser una lista' });
+    }
+    if (raw.length > PHONE_SYNC_MAX) {
+      return res.status(400).json({ message: `Máximo ${PHONE_SYNC_MAX} teléfonos por petición` });
+    }
+    const canonical = raw.map(canonicalPhone);
+    if (canonical.some(p => !p)) {
+      return res.status(400).json({ message: 'Teléfono no válido' });
+    }
+    const phones = Array.from(new Set(canonical));
+    if (phones.length === 0 || isLocalUserId(req.user.id)) return res.json({ found: [] });
+
+    const rows = await findUsersByPhones(phones);
+    const seen = new Set();
+    const found = [];
+    for (const user of rows) {
+      const id = String(user.id);
+      if (id === String(req.user.id) || seen.has(id)) continue;
+      seen.add(id);
+      found.push({ user_id: id, phone: user.canonical_phone, full_name: user.full_name || '' });
+    }
+    res.json({ found });
+  } catch (e) {
+    console.error('Contacts sync error:', e);
+    res.status(500).json({ message: e.message });
+  }
+});
+
 // Agregar contacto
 app.post('/api/contacts', auth, async (req, res) => {
   try {
-    const { contact_user_id, nickname, phone } = req.body;
-    console.log('[ADD CONTACT] body:', { contact_user_id, phone, nickname, caller: req.user?.id });
-    let targetId = contact_user_id && contact_user_id.trim() ? contact_user_id.trim() : null;
+    const { contact_user_id, nickname, phone } = req.body || {};
+    const requestedId = typeof contact_user_id === 'string' && contact_user_id.trim()
+      ? contact_user_id.trim() : null;
+    const displayName = typeof nickname === 'string' && nickname.trim() ? nickname.trim() : null;
+    if ((contact_user_id != null && typeof contact_user_id !== 'string') ||
+        (nickname != null && (typeof nickname !== 'string' || nickname.length > 100)) ||
+        (phone != null && (typeof phone !== 'string' || (phone !== '' && !canonicalPhone(phone))))) {
+      return res.status(400).json({ message: 'Datos de contacto no válidos' });
+    }
+
+    if (requestedId && !/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(requestedId)) {
+      return res.status(400).json({ message: 'ID de contacto no válido' });
+    }
+    if (!requestedId && !phone) {
+      return res.status(400).json({ message: 'ID de contacto o teléfono requerido' });
+    }
 
     if (isLocalUserId(req.user.id)) {
+      let targetId = requestedId;
       if (!targetId && phone) {
-        const target = getLocalAuthUser(phone, nickname || 'Usuario EGCHAT');
+        const target = getLocalAuthUser(phone, displayName || 'Usuario EGCHAT');
         targetId = target?.id;
       }
       const target = getLocalUserById(targetId);
-      if (!target || target.id === req.user.id) return res.status(404).json({ message: 'Usuario no encontrado con ese número' });
+      if (!target) return res.status(404).json({ message: 'Usuario no encontrado con ese número' });
+      if (target.id === req.user.id) return res.status(400).json({ message: 'No puedes añadirte a ti mismo' });
       return res.json({
         id: `contact-${target.id}`,
         contact_user_id: target.id,
@@ -3042,170 +2763,47 @@ app.post('/api/contacts', auth, async (req, res) => {
       });
     }
 
-    if (!targetId && phone) {
-      const targetUser = await findUserByPhone(phone);
-
-      console.log('[ADD CONTACT] phone search result:', targetUser);
-
-      if (!targetUser) {
-        return res.status(404).json({ message: 'Usuario no encontrado con ese número' });
-      }
-
-      targetId = targetUser.id;
-    }
-
-    if (!targetId) {
-      return res.status(400).json({ message: 'ID de contacto o teléfono requerido' });
-    }
-
-    console.log('[ADD CONTACT] targetId:', targetId);
-
-    // Verificar que el usuario a agregar existe
-    const { data: targetUser, error: userError } = await supabase
-      .from('users')
-      .select('id, phone, full_name')
-      .eq('id', targetId)
-      .single();
-
-    console.log('[ADD CONTACT] user by id:', targetUser?.id, 'error:', userError?.message);
-
-    if (userError || !targetUser) {
-      return res.status(404).json({ message: 'Usuario no encontrado' });
-    }
-
-    // Verificar que ya no sea contacto
-    const { data: existingContact } = await supabase
-      .from('contacts')
-      .select('id')
-      .eq('user_id', req.user.id)
-      .eq('contact_user_id', targetId)
-      .single();
-
-    if (existingContact) {
-      return res.status(409).json({ message: 'El usuario ya es tu contacto' });
-    }
-
-    // Agregar contacto
-    const insertData = {
-      user_id: req.user.id,
-      contact_user_id: targetId,
-      nickname: nickname || targetUser.full_name,
-      user_id_min: req.user.id < targetId ? req.user.id : targetId,
-      user_id_max: req.user.id < targetId ? targetId : req.user.id,
-    };
-    try {
-      const { data: contact, error } = await supabase
-        .from('contacts')
-        .insert(insertData)
-        .select('*')
-        .single();
-
+    let targetUser;
+    if (requestedId) {
+      const { data, error } = await supabase.from('users')
+        .select('id, phone, full_name, avatar_url').eq('id', requestedId)
+        .is('deleted_at', null).maybeSingle();
       if (error) throw error;
-
-      res.json({
-        id: contact.id,
-        contact_user_id: contact.contact_user_id,
-        name: contact.nickname || targetUser.full_name,
-        phone: targetUser.phone,
-        avatar_url: targetUser.avatar_url || '',
-        is_blocked: contact.is_blocked,
-        is_favorite: contact.is_favorite,
-        created_at: contact.created_at,
-        user: targetUser
-      });
-    } catch (insertErr) {
-      // Si falla por columnas extra no existentes, intentar sin user_id_min/max
-      if (insertErr.message?.includes('user_id_min') || insertErr.message?.includes('user_id_max')) {
-        const { data: contact, error } = await supabase
-          .from('contacts')
-          .insert({ user_id: req.user.id, contact_user_id: targetId, nickname: nickname || targetUser.full_name })
-          .select('*')
-          .single();
-        if (error) throw error;
-        return res.json({
-          id: contact.id,
-          contact_user_id: contact.contact_user_id,
-          name: contact.nickname || targetUser.full_name,
-          phone: targetUser.phone,
-          avatar_url: targetUser.avatar_url || '',
-          is_blocked: contact.is_blocked,
-          is_favorite: contact.is_favorite,
-          created_at: contact.created_at,
-          user: targetUser
-        });
-      }
-      throw insertErr;
+      targetUser = data;
+    } else {
+      targetUser = await findUserByPhone(phone);
     }
+    if (!targetUser) return res.status(404).json({ message: 'Usuario no encontrado con ese número' });
+    const targetId = targetUser.id;
+    if (String(targetId) === String(req.user.id)) {
+      return res.status(400).json({ message: 'No puedes añadirte a ti mismo' });
+    }
+
+    const readContact = () => supabase.from('contacts').select('*')
+      .eq('user_id', req.user.id).eq('contact_user_id', targetId).maybeSingle();
+    const formatContact = contact => ({
+      id: contact.id, contact_user_id: contact.contact_user_id,
+      name: contact.nickname || targetUser.full_name,
+      phone: targetUser.phone, avatar_url: targetUser.avatar_url || '',
+      is_blocked: contact.is_blocked, is_favorite: contact.is_favorite,
+      created_at: contact.created_at, user: targetUser,
+    });
+    const { data: existing, error: readError } = await readContact();
+    if (readError) throw readError;
+    if (existing) return res.json(formatContact(existing));
+
+    const { data: contact, error: insertError } = await supabase.from('contacts')
+      .insert({ user_id: req.user.id, contact_user_id: targetId, nickname: displayName || targetUser.full_name })
+      .select('*').single();
+    if (insertError?.code === '23505') {
+      const { data: concurrent, error } = await readContact();
+      if (error) throw error;
+      if (concurrent) return res.json(formatContact(concurrent));
+    }
+    if (insertError) throw insertError;
+    return res.json(formatContact(contact));
   } catch (e) {
     console.error('Add contact error:', e);
-    res.status(500).json({ message: e.message });
-  }
-});
-
-// Bloquear por userId (lo llama blockAPI.block desde el chat y ContactProfileModal)
-app.post('/api/users/block', auth, async (req, res) => {
-  try {
-    const blockedUserId = req.body?.blocked_user_id;
-    if (!blockedUserId || blockedUserId === req.user.id)
-      return res.status(400).json({ message: 'Usuario no valido.' });
-    // Actualiza la fila de contactos si existe; si no, inserta una nueva
-    const { data: existing } = await supabase
-      .from('contacts')
-      .select('id')
-      .eq('user_id', req.user.id)
-      .eq('contact_user_id', blockedUserId)
-      .maybeSingle();
-    if (existing) {
-      const { error } = await supabase.from('contacts').update({ is_blocked: true }).eq('id', existing.id);
-      if (error) throw error;
-    } else {
-      const { data: usr } = await supabase.from('users').select('phone, full_name').eq('id', blockedUserId).maybeSingle();
-      const { error } = await supabase.from('contacts').insert({
-        user_id: req.user.id,
-        contact_user_id: blockedUserId,
-        phone: usr?.phone || '',
-        name: usr?.full_name || '',
-        is_blocked: true,
-      });
-      if (error) throw error;
-    }
-    res.json({ ok: true, message: 'Usuario bloqueado.' });
-  } catch (e) {
-    console.error('Block user error:', e);
-    res.status(500).json({ message: e.message });
-  }
-});
-
-// Desbloquear por userId
-app.delete('/api/users/block/:userId', auth, async (req, res) => {
-  try {
-    const { userId } = req.params;
-    const { error } = await supabase
-      .from('contacts')
-      .update({ is_blocked: false })
-      .eq('user_id', req.user.id)
-      .eq('contact_user_id', userId);
-    if (error) throw error;
-    res.json({ ok: true, message: 'Usuario desbloqueado.' });
-  } catch (e) {
-    console.error('Unblock user error:', e);
-    res.status(500).json({ message: e.message });
-  }
-});
-
-// Listar bloqueados por userId (lo pide blockAPI.list)
-app.get('/api/users/blocked', auth, async (req, res) => {
-  try {
-    const { data, error } = await supabase
-      .from('contacts')
-      .select('contact_user_id, phone, name, created_at')
-      .eq('user_id', req.user.id)
-      .eq('is_blocked', true)
-      .order('created_at', { ascending: false });
-    if (error) throw error;
-    res.json((data || []).map(c => ({ blocked_user_id: c.contact_user_id, phone: c.phone, name: c.name })));
-  } catch (e) {
-    console.error('List blocked error:', e);
     res.status(500).json({ message: e.message });
   }
 });
@@ -3582,15 +3180,12 @@ const findUserByRef = async (ref) => {
   const raw = String(ref || '').trim();
   if (!raw) return null;
   const isUuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(raw);
-  if (isUuid) {
-    const { data } = await supabase
-      .from('users').select('id, phone, full_name, avatar_url').eq('id', raw).maybeSingle();
-    return data || null;
-  }
-  // Un traspaso no puede adivinar el destinatario: si el numero esta duplicado
-  // y ninguna fila lleva la forma canonica, se devuelve null y el pago no sale.
-  const { user } = await findAuthUserByPhone(raw, 'id, phone, full_name, avatar_url');
-  return user || null;
+  const phone = raw.replace(/[^\d+]/g, '');
+  const base = supabase.from('users').select('id, phone, full_name, avatar_url');
+  const { data } = isUuid
+    ? await base.eq('id', raw).maybeSingle()
+    : await base.eq('phone', phone).maybeSingle();
+  return data || null;
 };
 
 const getWallet = async (userId) => {
@@ -4977,9 +4572,6 @@ app.post('/api/cemac/transfers', auth, walletLimiter, async (req, res) => {
       });
     }
     
-    const pinCheck = await checkPinForOperation(req.user.id, req.body?.pin);
-    if (!pinCheck.ok) return pinErrorResponse(res, pinCheck.code);
-
     // Reintentar el mismo pedido devuelve la transferencia ya creada.
     if (external_id) {
       const { data: existing } = await supabase.from('cemac_transfers')
@@ -5092,7 +4684,7 @@ const LIA_COPY = {
   es: {
     emptyMessage: 'Escribe un mensaje para Lia-25.',
     tooLong: 'El mensaje es demasiado largo (máximo 2000 caracteres).',
-    greeting: '¡Hola! Soy Lia-25, tu asistente de EGCHAT. Puedo decirte tus notificaciones y mensajes pendientes, si debes pagar tu Djangue, tu saldo y tus movimientos, las noticias y el tiempo, y guiarte para pedir un taxi o enviar dinero. ¿Qué necesitas?',
+    greeting: '¡Hola! Soy Lia-25, tu asistente de EGCHAT. Puedo consultar tu saldo y tus movimientos, darte las noticias y el tiempo, buscar hospitales, farmacias y supermercados, y guiarte para pedir un taxi o enviar dinero. ¿Qué necesitas?',
     balance: 'Tu saldo actual es *{balance}*.',
     balanceWithMovements: 'Tu saldo actual es *{balance}*.\n\nTus últimos movimientos:\n{movements}',
     movementsTitle: 'Tus últimos movimientos:\n{movements}',
@@ -5111,14 +4703,7 @@ const LIA_COPY = {
     taxi: 'Para pedir un taxi abre MiTaxi, indica el origen y el destino y confirma.\nTarifas: moto 800 XAF, básico 1 500 XAF, premium 3 500 XAF.',
     transfer: 'Para enviar dinero entra en Cartera → Enviar; para retirar, Cartera → Retirar; para recargar, Cartera → Recargar.\nSi quieres, antes te digo tu saldo.',
     thanks: '¡De nada! Estoy aquí para lo que necesites.',
-    help: 'Puedo hacer esto por ti:\n• Consultar tu saldo y tus últimos movimientos.\n• Decirte tus notificaciones y mensajes pendientes.\n• Comprobar si debes pagar tu Djangue o si te toca cobrar.\n• Darte las noticias del día y el tiempo de tu ciudad.\n• Buscar hospitales, farmacias y supermercados.\n• Explicarte cómo pedir un taxi o enviar dinero.\nEscríbemelo o usa los botones de abajo.',
-    notificationsTitle: 'Tus notificaciones:\n{list}',
-    noNotifications: 'No tienes notificaciones ni mensajes pendientes ahora mismo.',
-    djangueTitle: 'Tus djangues:\n{list}',
-    noDjangue: 'Todavía no participas en ningún djangue. Puedes crear uno o unirte desde Mi Djangue.',
-    djangueOwe: 'En {name} te falta la cuota del turno actual: {quota}. Puedes pagarla en Mi Djangue.',
-    djanguePaid: 'En {name} ya pagaste la cuota de este turno.',
-    djangueMyTurn: 'En {name} te toca cobrar este turno.',
+    help: 'Puedo hacer esto por ti:\n• Consultar tu saldo y tus últimos movimientos.\n• Darte las noticias del día y el tiempo de tu ciudad.\n• Buscar hospitales, farmacias y supermercados.\n• Explicarte cómo pedir un taxi o enviar dinero.\nEscríbemelo o usa los botones de abajo.',
     unknown: 'No estoy seguro de haberte entendido. Prueba con: "mi saldo", "últimos movimientos", "noticias", "el tiempo", "taxi" o "hospitales".',
     serviceError: 'No he podido obtener esa información ahora mismo. Inténtalo de nuevo en unos segundos.',
     movementTypes: { deposit: 'Recarga', withdraw: 'Retiro', transfer: 'Transferencia', transfer_sent: 'Envío', transfer_received: 'Recibido', shopping_payment: 'Compra', payment: 'Pago', refund: 'Reembolso', default: 'Movimiento' },
@@ -5126,7 +4711,7 @@ const LIA_COPY = {
   fr: {
     emptyMessage: 'Écrivez un message à Lia-25.',
     tooLong: 'Le message est trop long (2000 caractères maximum).',
-    greeting: 'Bonjour ! Je suis Lia-25, votre assistante EGCHAT. Je peux vous dire vos notifications et messages en attente, si vous devez payer votre Djangue, votre solde et vos opérations, les actualités et la météo, et vous guider pour commander un taxi ou envoyer de l\'argent. Que puis-je faire ?',
+    greeting: 'Bonjour ! Je suis Lia-25, votre assistante EGCHAT. Je peux consulter votre solde et vos transactions, vous donner les actualités et la météo, chercher des hôpitaux, pharmacies et supermarchés, et vous guider pour commander un taxi ou envoyer de l\'argent. Que puis-je faire ?',
     balance: 'Votre solde actuel est de *{balance}*.',
     balanceWithMovements: 'Votre solde actuel est de *{balance}*.\n\nVos dernières transactions :\n{movements}',
     movementsTitle: 'Vos dernières transactions :\n{movements}',
@@ -5145,14 +4730,7 @@ const LIA_COPY = {
     taxi: 'Pour commander un taxi, ouvrez MiTaxi, indiquez le départ et la destination puis confirmez.\nTarifs : moto 800 XAF, basique 1 500 XAF, premium 3 500 XAF.',
     transfer: 'Pour envoyer de l\'argent, allez dans Portefeuille → Envoyer ; pour retirer, Portefeuille → Retirer ; pour recharger, Portefeuille → Recharger.\nJe peux d\'abord vous indiquer votre solde.',
     thanks: 'Avec plaisir ! Je suis là pour vous aider.',
-    help: 'Voici ce que je peux faire :\n• Consulter votre solde et vos dernières transactions.\n• Vous dire vos notifications et messages en attente.\n• Vérifier si vous devez payer votre Djangue ou si c\'est votre tour de recevoir.\n• Donner les actualités du jour et la météo de votre ville.\n• Chercher des hôpitaux, pharmacies et supermarchés.\n• Vous expliquer comment commander un taxi ou envoyer de l\'argent.\nÉcrivez-moi ou utilisez les boutons ci-dessous.',
-    notificationsTitle: 'Vos notifications :\n{list}',
-    noNotifications: 'Vous n\'avez aucune notification ni message en attente pour le moment.',
-    djangueTitle: 'Vos djangues :\n{list}',
-    noDjangue: 'Vous ne participez encore à aucun djangue. Vous pouvez en créer un ou en rejoindre un depuis Mi Djangue.',
-    djangueOwe: 'Dans {name}, il vous manque la cotisation du tour actuel : {quota}. Vous pouvez la payer dans Mi Djangue.',
-    djanguePaid: 'Dans {name}, vous avez déjà payé la cotisation de ce tour.',
-    djangueMyTurn: 'Dans {name}, c\'est à vous de recevoir ce tour.',
+    help: 'Voici ce que je peux faire :\n• Consulter votre solde et vos dernières transactions.\n• Donner les actualités du jour et la météo de votre ville.\n• Chercher des hôpitaux, pharmacies et supermarchés.\n• Vous expliquer comment commander un taxi ou envoyer de l\'argent.\nÉcrivez-moi ou utilisez les boutons ci-dessous.',
     unknown: 'Je ne suis pas sûr de comprendre. Essayez : « mon solde », « dernières transactions », « actualités », « météo », « taxi » ou « hôpitaux ».',
     serviceError: 'Je n\'ai pas pu obtenir cette information. Réessayez dans quelques secondes.',
     movementTypes: { deposit: 'Rechargement', withdraw: 'Retrait', transfer: 'Transfert', transfer_sent: 'Envoi', transfer_received: 'Reçu', shopping_payment: 'Achat', payment: 'Paiement', refund: 'Remboursement', default: 'Mouvement' },
@@ -5160,7 +4738,7 @@ const LIA_COPY = {
   en: {
     emptyMessage: 'Write a message to Lia-25.',
     tooLong: 'The message is too long (2000 characters maximum).',
-    greeting: 'Hi! I am Lia-25, your EGCHAT assistant. I can tell you your pending notifications and messages, whether you need to pay your Djangue, your balance and transactions, the news and weather, and guide you to request a taxi or send money. What do you need?',
+    greeting: 'Hi! I am Lia-25, your EGCHAT assistant. I can check your balance and transactions, give you today\'s news and weather, find hospitals, pharmacies and supermarkets, and guide you to request a taxi or send money. What do you need?',
     balance: 'Your current balance is *{balance}*.',
     balanceWithMovements: 'Your current balance is *{balance}*.\n\nYour latest transactions:\n{movements}',
     movementsTitle: 'Your latest transactions:\n{movements}',
@@ -5179,14 +4757,7 @@ const LIA_COPY = {
     taxi: 'To request a taxi, open MiTaxi, set your pickup and destination, then confirm.\nFares: moto 800 XAF, basic 1 500 XAF, premium 3 500 XAF.',
     transfer: 'To send money go to Wallet → Send; to withdraw, Wallet → Withdraw; to top up, Wallet → Top up.\nI can tell you your balance first.',
     thanks: 'You are welcome! I am here to help.',
-    help: 'Here is what I can do:\n• Check your balance and latest transactions.\n• Tell you your pending notifications and messages.\n• Check if you need to pay your Djangue or if it is your turn to receive.\n• Give you today\'s news and your city\'s weather.\n• Find hospitals, pharmacies and supermarkets.\n• Explain how to request a taxi or send money.\nType it or use the buttons below.',
-    notificationsTitle: 'Your notifications:\n{list}',
-    noNotifications: 'You have no pending notifications or messages right now.',
-    djangueTitle: 'Your djangues:\n{list}',
-    noDjangue: 'You are not in any djangue yet. You can create or join one from Mi Djangue.',
-    djangueOwe: 'In {name} your contribution for the current turn is still due: {quota}. You can pay it in Mi Djangue.',
-    djanguePaid: 'In {name} you already paid this turn\'s contribution.',
-    djangueMyTurn: 'In {name} it is your turn to receive.',
+    help: 'Here is what I can do:\n• Check your balance and latest transactions.\n• Give you today\'s news and your city\'s weather.\n• Find hospitals, pharmacies and supermarkets.\n• Guide you to request a taxi or send money.\nType it or use the buttons below.',
     unknown: 'I am not sure I understood. Try: "my balance", "latest transactions", "news", "weather", "taxi" or "hospitals".',
     serviceError: 'I could not get that information right now. Please try again in a few seconds.',
     movementTypes: { deposit: 'Top-up', withdraw: 'Withdrawal', transfer: 'Transfer', transfer_sent: 'Sent', transfer_received: 'Received', shopping_payment: 'Purchase', payment: 'Payment', refund: 'Refund', default: 'Transaction' },
@@ -5194,7 +4765,7 @@ const LIA_COPY = {
   pt: {
     emptyMessage: 'Escreva uma mensagem para a Lia-25.',
     tooLong: 'A mensagem é demasiado longa (máximo 2000 caracteres).',
-    greeting: 'Olá! Sou a Lia-25, a sua assistente EGCHAT. Posso dizer-lhe as suas notificações e mensagens pendentes, se tem de pagar o seu Djangue, o seu saldo e as suas transações, as notícias e o tempo, e orientá-lo para pedir um táxi ou enviar dinheiro. O que precisa?',
+    greeting: 'Olá! Sou a Lia-25, a sua assistente EGCHAT. Posso consultar o seu saldo e as suas transações, dar as notícias e o tempo, procurar hospitais, farmácias e supermercados, e orientá-lo para pedir um táxi ou enviar dinheiro. O que precisa?',
     balance: 'O seu saldo atual é *{balance}*.',
     balanceWithMovements: 'O seu saldo atual é *{balance}*.\n\nÚltimas transações:\n{movements}',
     movementsTitle: 'Últimas transações:\n{movements}',
@@ -5213,14 +4784,7 @@ const LIA_COPY = {
     taxi: 'Para pedir um táxi, abra o MiTaxi, indique a origem e o destino e confirme.\nTarifas: moto 800 XAF, básico 1 500 XAF, premium 3 500 XAF.',
     transfer: 'Para enviar dinheiro vá a Carteira → Enviar; para levantar, Carteira → Levantar; para recarregar, Carteira → Recarregar.\nPosso dizer-lhe primeiro o seu saldo.',
     thanks: 'De nada! Estou aqui para ajudar.',
-    help: 'Posso fazer isto por si:\n• Consultar o saldo e as últimas transações.\n• Dizer-lhe as suas notificações e mensagens pendentes.\n• Verificar se tem de pagar o seu Djangue ou se é a sua vez de receber.\n• Dar as notícias do dia e o tempo da sua cidade.\n• Procurar hospitais, farmácias e supermercados.\n• Explicar como pedir um táxi ou enviar dinheiro.\nEscreva ou use os botões abaixo.',
-    notificationsTitle: 'As suas notificações:\n{list}',
-    noNotifications: 'Não tem notificações nem mensagens pendentes de momento.',
-    djangueTitle: 'Os seus djangues:\n{list}',
-    noDjangue: 'Ainda não participa em nenhum djangue. Pode criar ou entrar num em Mi Djangue.',
-    djangueOwe: 'No {name} falta a sua quota do turno atual: {quota}. Pode pagá-la em Mi Djangue.',
-    djanguePaid: 'No {name} já pagou a quota deste turno.',
-    djangueMyTurn: 'No {name} é a sua vez de receber.',
+    help: 'Posso fazer isto por si:\n• Consultar o saldo e as últimas transações.\n• Dar as notícias do dia e o tempo da sua cidade.\n• Procurar hospitais, farmácias e supermercados.\n• Explicar como pedir um táxi ou enviar dinheiro.\nEscreva ou use os botões abaixo.',
     unknown: 'Não tenho a certeza de ter entendido. Tente: "o meu saldo", "últimas transações", "notícias", "tempo", "táxi" ou "hospitais".',
     serviceError: 'Não consegui obter essa informação agora. Tente novamente em alguns segundos.',
     movementTypes: { deposit: 'Recarregamento', withdraw: 'Levantamento', transfer: 'Transferência', transfer_sent: 'Envio', transfer_received: 'Recebido', shopping_payment: 'Compra', payment: 'Pagamento', refund: 'Reembolso', default: 'Movimento' },
@@ -5228,8 +4792,6 @@ const LIA_COPY = {
 };
 
 const LIA_INTENTS = [
-  ['djangue', ['djangue', 'djangues', 'tanda', 'tandas', 'cuota', 'cuotas', 'ahorro rotativo', 'cote', 'cotisation', 'tontine', 'poupanca', 'poupança']],
-  ['notifications', ['notificacion', 'notificaciones', 'notification', 'notifications', 'aviso', 'avisos', 'pendiente', 'pendientes', 'mensajes nuevos', 'mensaje nuevo', 'nao lidas', 'nao lidos', 'não lidas', 'não lidos', 'non lus', 'non lues', 'unread']],
   ['activity', ['actividad', 'movimiento', 'movimientos', 'transaccion', 'transacciones', 'resumen', 'historico', 'extracto', 'transaction', 'transactions', 'activity', 'summary', 'historique', 'activite', 'atividade', 'movimentos', 'resumo']],
   ['balance', ['saldo', 'balance', 'solde', 'sald', 'dinero', 'cuanto tengo', 'cuanto dinero', 'tengo en la cuenta', 'cartera', 'wallet', 'argent', 'money', 'dinheiro', 'carteira', 'portefeuille', 'efectivo', 'cash']],
   ['news', ['noticia', 'noticias', 'actualidad', 'actualite', 'actualites', 'news', 'novidade', 'novidades', 'partido', 'futbol', 'deporte', 'deportes', 'match', 'football', 'esporte', 'esportes', 'jogo']],
@@ -5566,20 +5128,8 @@ const liaWeatherReply = async (message, lang, city) => {
   }
 };
 
-// El ancla de idioma va en el propio idioma destino: un system prompt entero
-// en español empujaba al modelo a responder en español (o a saltar al
-// portugués) aunque la app estuviera en francés o inglés.
-const LIA_LANG_PIN = {
-  es: 'IDIOMA OBLIGATORIO: español. Responde SIEMPRE en español, aunque el usuario escriba en otro idioma o el historial esté en otra lengua. Nunca cambies de idioma a mitad de la conversación.',
-  fr: 'LANGUE OBLIGATOIRE : français. Réponds TOUJOURS en français, même si l\'utilisateur écrit dans une autre langue ou si l\'historique est dans une autre langue. Ne change jamais de langue en cours de conversation.',
-  en: 'MANDATORY LANGUAGE: English. ALWAYS reply in English, even if the user writes in another language or the history is in another language. Never switch languages mid-conversation.',
-  pt: 'IDIOMA OBRIGATÓRIO: português. Responde SEMPRE em português, mesmo que o utilizador escreva noutro idioma ou o histórico esteja noutra língua. Nunca mudes de idioma a meio da conversa.',
-};
-
 const liaBuildSystem = (lang, profile, wallet) => [
-  LIA_LANG_PIN[lang] || LIA_LANG_PIN.es,
-  `Eres Lia-25, la asistente de EGCHAT, una superapp de Guinea Ecuatorial: dinero móvil en XAF, chat, Mi Djangue (tandas de ahorro rotativo), MiTaxi, Salud, Supermercados, Noticias, Seguros y zona CEMAC.`,
-  `Eres internacional: entiendes mensajes escritos en cualquier idioma y puedes hablar de cualquier país del mundo; para divisas extranjeras usa convertir_moneda. Pero tu respuesta sale siempre en el idioma obligatorio de arriba.`,
+  `Eres Lia-25, la asistente de EGCHAT, una superapp de Guinea Ecuatorial: dinero móvil en XAF, chat, MiTaxi, Salud, Supermercados, Noticias, Seguros y zona CEMAC.`,
   `Forma de trabajar:`,
   `1. Antes de dar cualquier dato de la cuenta, precios, noticias o lugares, consulta la herramienta correspondiente y responde con lo que devuelva. No inventes cifras, direcciones, teléfonos, horarios ni comisiones.`,
   `2. Si falta un dato imprescindible para resolver o ejecutar (importe, destinatario, ciudad), haz una sola pregunta corta con las opciones concretas.`,
@@ -5587,176 +5137,14 @@ const liaBuildSystem = (lang, profile, wallet) => [
   `4. Para enviar dinero: si el destinatario es un nombre, resuélvelo antes con buscar_destinatario y, si hay varios iguales, pregunta cuál; luego usa preparar_transferencia, muestra el resumen y pide confirmación con el PIN en la app. Nunca afirmes que ya enviaste, pediste o compraste algo.`,
   `5. Para abrir una pantalla usa abrir_pantalla y dile al usuario que la tiene lista; no digas que ya está abierta.`,
   `6. Para «en qué he gastado», «cuánto entra/sale» o comparar periodos usa analizar_gastos. Para «cuánto puedo enviar/retirar hoy» usa consultar_limites. Para cualquier conversión usa convertir_moneda: no hagas la cuenta de memoria.`,
-  `7. Para «qué tengo pendiente», «mis notificaciones» o «tengo mensajes nuevos» usa consultar_notificaciones. Para «debo pagar el djangue», «mi tanda» o «mi cuota» usa consultar_djangue y di con claridad si debe pagar, cuánto y en qué tanda; si ya pagó o le toca cobrar, dilo también.`,
-  `8. Responde solo a la última petición del usuario; si el tema cambió, ignora el anterior por completo.`,
-  `9. Sé precisa y breve (máximo 90 palabras salvo que pidan detalle). No expliques tu proceso, no menciones herramientas, JSON, errores técnicos ni el modelo.`,
+  `7. Responde solo a la última petición del usuario; si el tema cambió, ignora el anterior por completo.`,
+  `8. Sé precisa y breve (máximo 90 palabras salvo que pidan detalle). No expliques tu proceso, no menciones herramientas, JSON, errores técnicos ni el modelo.`,
   `Datos reales del usuario (no los inventes ni los cambies): saldo ${liaMoney(wallet.balance)}; nombre ${profile?.full_name || 'no indicado'}; ciudad ${profile?.city || 'no indicada'}.`,
   `Datos de referencia de la app: tarifas MiTaxi moto 800 XAF, básico 1 500 XAF, premium 3 500 XAF (tarifa plana por viaje, no por km).`,
-  `Pantallas de la app: Cartera (saldo, recargar, retirar, enviar), Mi Djangue, MiTaxi, Salud, Supermercados, Noticias, Seguros, CEMAC, Bancos, Tarjetas.`,
+  `Pantallas de la app: Cartera (saldo, recargar, retirar, enviar), MiTaxi, Salud, Supermercados, Noticias, Seguros, CEMAC, Bancos, Tarjetas.`,
   `Responde SIEMPRE en ${LIA_LANG_NAMES[lang] || 'español'}, de forma clara y amable, con negritas solo cuando aporten.`,
   `Si no puedes resolver algo, dilo en una frase y ofrece la pantalla exacta donde se hace.`,
 ].join('\n');
-
-// ── Candado de idioma ───────────────────────────────────────────────
-// El modelo a veces contesta en portugués cuando la app está en español.
-// Se puntúa la lengua real de la respuesta y, si no coincide con la pedida,
-// se reescribe una sola vez en el idioma correcto antes de entregarla.
-const LIA_LANG_STOPWORDS = {
-  es: ['el', 'la', 'los', 'las', 'tu', 'tus', 'puedes', 'gracias', 'hola', 'qué', 'cómo', 'está', 'estás', 'esto', 'ahora', 'tienes', 'tiene', 'aquí', 'todavía', 'consulta', 'puedo', 'quieres', 'según'],
-  fr: ['le', 'les', 'votre', 'vos', 'vous', 'est', 'pour', 'avec', 'bonjour', 'merci', 'des', 'une', 'nous', 'êtes', 'votre', 'solde', 'français', 'maintenant', 'peux', 'veux', 'consultez'],
-  en: ['the', 'your', 'you', 'is', 'are', 'balance', 'thanks', 'hello', 'please', 'what', 'how', 'can', 'with', 'and', 'have', 'this', 'now', 'check', 'want', 'english'],
-  pt: ['você', 'seu', 'sua', 'seus', 'suas', 'olá', 'obrigado', 'obrigada', 'não', 'também', 'então', 'está', 'isto', 'agora', 'pode', 'posso', 'consulta', 'português', 'ainda', 'aqui'],
-};
-const LIA_LANG_MARKS = {
-  es: /[ñ¿¡]/g,
-  fr: /[èêëùûœç]/g,
-  en: null,
-  pt: /[ãõ]/g,
-};
-
-const liaLangScores = (text) => {
-  const s = ` ${String(text || '').toLowerCase().replace(/[.,;:!?"'(){}\[\]…—–*]/g, ' ').replace(/\s+/g, ' ')} `;
-  const scores = {};
-  for (const lang of LIA_LANGS) {
-    let n = LIA_LANG_STOPWORDS[lang].reduce((acc, w) => (s.includes(` ${w} `) ? acc + 1 : acc), 0);
-    const marks = LIA_LANG_MARKS[lang];
-    if (marks) n += (s.match(marks) || []).length * 2;
-    scores[lang] = n;
-  }
-  return scores;
-};
-
-const liaEnsureLang = async (text, lang) => {
-  if (!text || text.length < 60) return text;
-  const scores = liaLangScores(text);
-  const best = LIA_LANGS.slice().sort((a, b) => scores[b] - scores[a])[0];
-  if (best === lang || scores[best] < 3 || scores[best] <= (scores[lang] || 0) + 1) return text;
-  const provider = liaProvider();
-  if (!provider) return text;
-  const targetNames = { es: 'Spanish', fr: 'French', en: 'English', pt: 'European Portuguese' };
-  const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), 20000);
-  try {
-    const response = await fetch(`${provider.base}/chat/completions`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${provider.key}` },
-      body: JSON.stringify({
-        model: provider.chatModel,
-        temperature: 0,
-        max_tokens: 800,
-        messages: [
-          { role: 'system', content: `You are a translation editor. Rewrite the assistant text into ${targetNames[lang] || 'Spanish'}. Keep EXACTLY the same data, numbers, names, currency amounts and **bold** formatting. Do not add, remove or comment anything. Output only the rewritten text.` },
-          { role: 'user', content: text.slice(0, 3000) },
-        ],
-      }),
-      signal: controller.signal,
-    });
-    if (!response.ok) return text;
-    const rewritten = (await response.json())?.choices?.[0]?.message?.content;
-    return typeof rewritten === 'string' && rewritten.trim() ? rewritten.trim() : text;
-  } catch (e) {
-    console.warn('LIA language guard failed:', e?.message || e);
-    return text;
-  } finally {
-    clearTimeout(timer);
-  }
-};
-
-// ── Datos de la app para LIA ────────────────────────────────────────
-// Mensajes sin leer y avisos de djangue: lo mismo que ve la pantalla de
-// notificaciones, para que LIA pueda decir qué tiene pendiente el usuario.
-const liaGetNotifications = async (userId, limit = 8) => {
-  const out = [];
-  try {
-    const { data: parts } = await supabase.from('chat_participants').select('chat_id').eq('user_id', userId);
-    const chatIds = (parts || []).map((p) => p.chat_id);
-    if (chatIds.length) {
-      const { data: msgs } = await supabase.from('messages')
-        .select('id, text, chat_id, sender_id, created_at')
-        .in('chat_id', chatIds)
-        .neq('sender_id', userId)
-        .eq('status', 'sent')
-        .order('created_at', { ascending: false })
-        .limit(limit);
-      const senderIds = [...new Set((msgs || []).map((m) => m.sender_id).filter(Boolean))];
-      const { data: senders } = senderIds.length
-        ? await supabase.from('users').select('id, full_name').in('id', senderIds)
-        : { data: [] };
-      const byId = Object.fromEntries((senders || []).map((u) => [String(u.id), u.full_name]));
-      (msgs || []).forEach((m) => out.push({
-        tipo: 'mensaje',
-        de: byId[String(m.sender_id)] || 'un contacto',
-        texto: String(m.text || '').slice(0, 120),
-        fecha: m.created_at,
-      }));
-    }
-  } catch (e) {
-    console.warn('LIA notifications messages error:', e?.message || e);
-  }
-  try {
-    const { data: dj } = await supabase.from('djangue_notifications')
-      .select('title, message, sent_at, type')
-      .eq('user_id', userId)
-      .eq('read', false)
-      .order('sent_at', { ascending: false })
-      .limit(limit);
-    (dj || []).forEach((n) => out.push({
-      tipo: 'djangue',
-      de: n.title,
-      texto: String(n.message || '').slice(0, 160),
-      fecha: n.sent_at,
-    }));
-  } catch (e) {
-    console.warn('LIA notifications djangue error:', e?.message || e);
-  }
-  out.sort((a, b) => new Date(b.fecha || 0) - new Date(a.fecha || 0));
-  return out.slice(0, limit);
-};
-
-// Estado de cada tanda del usuario: si ya pagó el turno actual, cuánto debe,
-// si le toca cobrar y las multas pendientes.
-const liaDjangueSummary = async (userId) => {
-  const { data: filas, error } = await supabase.from('djangue_members')
-    .select('group_id, turn_order, status')
-    .eq('user_id', userId)
-    .neq('status', 'removed');
-  if (error) {
-    return { error: djFaltaEsquema(error) ? 'El esquema de djangue no está en la base' : 'No se pudieron leer tus djangues' };
-  }
-  const ids = [...new Set((filas || []).map((f) => f.group_id))];
-  if (!ids.length) return { djangues: [] };
-  const [{ data: grupos }, { data: contribs }, { data: multas }] = await Promise.all([
-    supabase.from('djangue_groups').select('*').in('id', ids),
-    supabase.from('djangue_contributions').select('group_id,user_id,turn_number,status').in('group_id', ids),
-    supabase.from('djangue_penalties').select('group_id,penalty_amount,status').eq('user_id', userId).in('group_id', ids),
-  ]);
-  const djangues = (grupos || []).map((g) => {
-    const turno = Number(g.current_turn) || 1;
-    const mia = (contribs || []).find((c) => c.group_id === g.id && c.user_id === userId && Number(c.turn_number) === turno);
-    const pagada = !!mia && mia.status === 'paid';
-    const justificada = !!mia && mia.status === 'justified';
-    const esMiTurno = (filas || []).some((f) => f.group_id === g.id && Number(f.turn_order) === turno);
-    const multa = (multas || [])
-      .filter((p) => p.group_id === g.id && p.status !== 'paid')
-      .reduce((s, p) => s + djNum(p.penalty_amount), 0);
-    return {
-      nombre: g.name,
-      cuota: djNum(g.quota_amount),
-      moneda: g.currency || 'XAF',
-      frecuencia: g.frequency,
-      estado: g.status || 'active',
-      turno_actual: turno,
-      mi_rol: g.owner_id === userId ? 'owner' : g.secretary_id === userId ? 'secretary' : 'member',
-      es_mi_turno: esMiTurno,
-      cuota_pagada: pagada,
-      cuota_justificada: justificada,
-      debo_pagar: !esMiTurno && !pagada && !justificada && (g.status || 'active') === 'active',
-      multas_pendientes: roundAmount(multa),
-      proxima_entrega: g.next_payout_at || null,
-    };
-  });
-  return { djangues };
-};
 
 // ── Herramientas de LIA ─────────────────────────────────────────────
 // Cada herramienta devuelve datos reales y el modelo decide cuál usar.
@@ -5932,32 +5320,11 @@ const LIA_TOOL_DEFS = [
         properties: {
           pantalla: {
             type: 'string',
-            enum: ['cartera', 'enviar', 'recargar', 'retirar', 'taxi', 'salud', 'supermercados', 'noticias', 'bancos', 'tarjetas', 'seguros', 'cemac', 'djangue'],
+            enum: ['cartera', 'enviar', 'recargar', 'retirar', 'taxi', 'salud', 'supermercados', 'noticias', 'bancos', 'tarjetas', 'seguros', 'cemac'],
           },
         },
         required: ['pantalla'],
       },
-    },
-  },
-  {
-    type: 'function',
-    function: {
-      name: 'consultar_notificaciones',
-      description: 'Notificaciones y mensajes sin leer del usuario: quién le escribió, qué dice y avisos de sus djangues.',
-      parameters: {
-        type: 'object',
-        properties: {
-          limite: { type: 'integer', description: 'Cantidad entre 1 y 10. Por defecto 8.', minimum: 1, maximum: 10 },
-        },
-      },
-    },
-  },
-  {
-    type: 'function',
-    function: {
-      name: 'consultar_djangue',
-      description: 'Tandas de ahorro (djangue) del usuario: cuota, si ya pagó el turno actual, si debe pagar, si le toca cobrar y multas pendientes.',
-      parameters: { type: 'object', properties: {} },
     },
   },
 ];
@@ -6121,13 +5488,6 @@ const liaRunTool = async (name, args, userId, lang) => {
     }
     case 'abrir_pantalla':
       return { pantalla: a.pantalla, abrir_en_app: true, ejecutado: false };
-    case 'consultar_notificaciones': {
-      const limite = Math.min(Math.max(Number(a.limite) || 8, 1), 10);
-      const items = await liaGetNotifications(userId, limite);
-      return { total: items.length, notificaciones: items };
-    }
-    case 'consultar_djangue':
-      return await liaDjangueSummary(userId);
     default:
       return { error: `Herramienta desconocida: ${name}` };
   }
@@ -6255,23 +5615,6 @@ const liaAnswer = async (intent, message, lang, userId, history) => {
       if (!movements.length) return copy.noMovements;
       return liaFill(copy.movementsTitle, { movements: movements.map((tx) => liaMovementLine(tx, lang)).join('\n') });
     }
-    case 'notifications': {
-      const items = await liaGetNotifications(userId, 6);
-      if (!items.length) return copy.noNotifications;
-      const list = items.map((n) => `• ${n.de}: ${n.texto}`).join('\n');
-      return liaFill(copy.notificationsTitle, { list });
-    }
-    case 'djangue': {
-      const res = await liaDjangueSummary(userId);
-      if (res.error) return res.error;
-      if (!res.djangues.length) return copy.noDjangue;
-      const lines = res.djangues.map((d) => {
-        if (d.es_mi_turno) return liaFill(copy.djangueMyTurn, { name: d.nombre });
-        if (d.debo_pagar) return liaFill(copy.djangueOwe, { name: d.nombre, quota: liaMoney(d.cuota) });
-        return liaFill(copy.djanguePaid, { name: d.nombre });
-      });
-      return liaFill(copy.djangueTitle, { list: lines.join('\n') });
-    }
     case 'news': {
       if (!Array.isArray(NOTICIAS) || !NOTICIAS.length) return copy.noNews;
       const list = NOTICIAS.slice(0, 5).map((item) => `• ${item.title} (${item.source})`).join('\n');
@@ -6363,7 +5706,7 @@ app.post('/api/lia/chat', auth, async (req, res) => {
         lang, message, history: req.body?.history, userId: req.user.id, profile, wallet,
       });
       if (agent) {
-        reply = await liaEnsureLang(agent.text, lang);
+        reply = agent.text;
         tools = agent.used;
         nav = agent.nav || null;
         transfer = agent.transfer || null;
@@ -6437,7 +5780,7 @@ app.get('/api/lia/status', auth, (_req, res) => {
     tools: LIA_TOOL_DEFS.map((tool) => tool.function.name),
     dictation: Boolean(provider),
     languages: LIA_LANGS,
-    features: ['balance', 'movements', 'spending_analysis', 'limits', 'contacts', 'conversion', 'news', 'weather', 'health', 'markets', 'atm', 'banks', 'rates', 'cards', 'taxi', 'transfers', 'notifications', 'djangue', 'languages', 'help', 'attachments', 'vision', 'documents'],
+    features: ['balance', 'movements', 'spending_analysis', 'limits', 'contacts', 'conversion', 'news', 'weather', 'health', 'markets', 'atm', 'banks', 'rates', 'cards', 'taxi', 'transfers', 'help', 'attachments', 'vision', 'documents'],
   });
 });
 
@@ -6478,10 +5821,8 @@ app.post('/api/admin/reset-password', async (req, res) => {
   if (!isAdminKeyValid(key)) return res.status(403).json({ message: 'No autorizado' });
   const { phone, newPassword } = req.body;
   if (!phone || !newPassword) return res.status(400).json({ message: 'phone y newPassword requeridos' });
-  const { user: objetivo, ambiguous } = await findAuthUserByPhone(phone);
-  if (!objetivo) return res.status(404).json({ message: ambiguous ? AMBIGUO_MENSAJE : 'Usuario no encontrado' });
   const hashed = await bcrypt.hash(newPassword, 10);
-  const { data, error } = await supabase.from('users').update({ password_hash: hashed }).eq('id', objetivo.id).select('id, phone, full_name').single();
+  const { data, error } = await supabase.from('users').update({ password_hash: hashed }).eq('phone', phone).select('id, phone, full_name').single();
   if (error || !data) return res.status(404).json({ message: 'Usuario no encontrado', error: error?.message });
   res.json({ message: 'Contraseña reseteada', user: data });
 });
@@ -6705,8 +6046,6 @@ app.post('/api/servicios/segesa/pagar', auth, walletLimiter, async (req, res) =>
     message: 'factura_id requerido: se paga una factura consultada, no un importe libre',
     code: 'BILL_ID_REQUIRED',
   });
-  const pinCheck = await checkPinForOperation(req.user.id, req.body?.pin);
-  if (!pinCheck.ok) return pinErrorResponse(res, pinCheck.code);
   const out = await servicePay('segesa', factura_id, req.user.id);
   if (!out.ok) return res.status(out.http || 400).json(out);
   await createServiceOrder(req.user.id, 'segesa', 'pagar', out.response.importe, out.response.bill_id, req.body, out.response);
@@ -6728,8 +6067,6 @@ app.post('/api/servicios/snge/pagar', auth, walletLimiter, async (req, res) => {
     message: 'factura_id requerido: se paga una factura consultada, no un importe libre',
     code: 'BILL_ID_REQUIRED',
   });
-  const pinCheck = await checkPinForOperation(req.user.id, req.body?.pin);
-  if (!pinCheck.ok) return pinErrorResponse(res, pinCheck.code);
   const out = await servicePay('snge', factura_id, req.user.id);
   if (!out.ok) return res.status(out.http || 400).json(out);
   await createServiceOrder(req.user.id, 'snge', 'pagar', out.response.importe, out.response.bill_id, req.body, out.response);
@@ -6751,8 +6088,6 @@ app.post('/api/servicios/dgi/pagar', auth, walletLimiter, async (req, res) => {
     message: 'factura_id requerido: se paga una factura consultada, no un importe libre',
     code: 'BILL_ID_REQUIRED',
   });
-  const pinCheck = await checkPinForOperation(req.user.id, req.body?.pin);
-  if (!pinCheck.ok) return pinErrorResponse(res, pinCheck.code);
   const out = await servicePay('dgi', factura_id, req.user.id);
   if (!out.ok) return res.status(out.http || 400).json(out);
   await createServiceOrder(req.user.id, 'dgi', 'pagar', out.response.importe, out.response.bill_id, req.body, out.response);
@@ -6889,8 +6224,6 @@ app.get('/api/servicios/solicitudes', auth, async (req, res) => {
 app.post('/api/servicios/correos/enviar', auth, walletLimiter, async (req, res) => {
   const { destinatario, peso, tipo } = req.body;
   if (!destinatario) return res.status(400).json({ message: 'destinatario requerido', code: 'VALIDATION_ERROR' });
-  const pinCheck = await checkPinForOperation(req.user.id, req.body?.pin);
-  if (!pinCheck.ok) return pinErrorResponse(res, pinCheck.code);
   const variant = ['nacional', 'express', 'internacional', 'apartado'].includes(tipo) ? tipo : 'nacional';
 
   const tarifa = await readTariff('correos', variant);
@@ -6944,8 +6277,6 @@ app.get('/api/supermarkets/:smId/products', auth, async (req, res) => {
 
 app.post('/api/supermarkets/orders', auth, walletLimiter, async (req, res) => {
   const { items, supermarketId, address, external_id } = req.body;
-  const pinCheck = await checkPinForOperation(req.user.id, req.body?.pin);
-  if (!pinCheck.ok) return pinErrorResponse(res, pinCheck.code);
   if (external_id) {
     const { data: existing } = await supabase.from('service_orders').select('*').eq('order_ref', external_id).eq('user_id', req.user.id).maybeSingle();
     if (existing) return res.json({ orderId: existing.order_ref, status: existing.status, total: existing.amount, balance: null, eta: '30-45 min', idempotent: true });
@@ -7043,8 +6374,6 @@ app.get('/api/salud/medicamentos', auth, async (req, res) => {
 
 app.post('/api/salud/medicamentos/pedido', auth, walletLimiter, async (req, res) => {
   const { items, farmaciaId, direccion, external_id } = req.body || {};
-  const pinCheck = await checkPinForOperation(req.user.id, req.body?.pin);
-  if (!pinCheck.ok) return pinErrorResponse(res, pinCheck.code);
   const pedido = (Array.isArray(items) ? items : []).map(i => ({
     product_id: String(i?.product_id ?? i?.id ?? '').trim(),
     qty: Number(i?.qty ?? i?.cantidad ?? 1),
@@ -7082,128 +6411,10 @@ app.post('/api/salud/medicamentos/pedido', auth, walletLimiter, async (req, res)
 // ════════════════════════════════════════════════════════════════════
 // TAXI
 // ════════════════════════════════════════════════════════════════════
-
-// Posición real de los conductores. Cada app en Modo Conductor manda su GPS;
-// sin latido reciente el conductor no cuenta como disponible. Grúa y mudanza
-// son servicios programados: no se despachan por cercanía.
-const TAXI_ON_DEMAND = ['moto', 'basic', 'premium', 'package'];
-const TAXI_DRIVER_TTL_SEC = 45;
-const TAXI_MAX_PICKUP_KM = 8;
-const TAXI_CITY_KMH = 22;
-
-const taxiDistanceKm = (a, b) => {
-  const rad = x => (x * Math.PI) / 180;
-  const dLat = rad(b.lat - a.lat), dLng = rad(b.lng - a.lng);
-  const h = Math.sin(dLat / 2) ** 2 + Math.cos(rad(a.lat)) * Math.cos(rad(b.lat)) * Math.sin(dLng / 2) ** 2;
-  return 2 * 6371 * Math.asin(Math.min(1, Math.sqrt(h)));
-};
-const taxiEtaMin = km => Math.max(1, Math.round((km / TAXI_CITY_KMH) * 60));
-
-// Acepta { address, lat, lng } o la cadena antigua: un cliente viejo que aún
-// manda solo la dirección no rompe el viaje, solo pierde el ETA por GPS.
-const taxiPlace = value => {
-  if (typeof value === 'string') return { address: value, lat: null, lng: null };
-  const lat = Number(value?.lat), lng = Number(value?.lng);
-  return {
-    address: typeof value?.address === 'string' ? value.address : '',
-    lat: Number.isFinite(lat) && Math.abs(lat) <= 90 ? lat : null,
-    lng: Number.isFinite(lng) && Math.abs(lng) <= 180 ? lng : null,
-  };
-};
-
-const taxiVehicleName = { moto: 'Moto Honda', basic: 'Toyota Corolla', premium: 'SUV Toyota', tow: 'Camión grúa', moving: 'Camión de mudanza', package: 'Moto de reparto' };
-
-const findNearestDriver = async (variant, coords) => {
-  if (!TAXI_ON_DEMAND.includes(variant) || !coords) return null;
-  const since = new Date(Date.now() - TAXI_DRIVER_TTL_SEC * 1000).toISOString();
-  const { data, error } = await supabase.from('taxi_driver_positions')
-    .select('user_id, vehicle_type, plate, vehicle_model, driver_name, driver_phone, driver_rating, lat, lng')
-    .eq('status', 'available').eq('vehicle_type', variant)
-    .gte('last_seen', since).limit(25);
-  if (error || !data?.length) return null;
-  let best = null;
-  for (const d of data) {
-    const km = taxiDistanceKm(coords, { lat: Number(d.lat), lng: Number(d.lng) });
-    if (km > TAXI_MAX_PICKUP_KM) continue;
-    if (!best || km < best.km) best = { d, km };
-  }
-  if (!best) return null;
-  return {
-    km: best.km,
-    etaMin: taxiEtaMin(best.km),
-    driver: {
-      user_id: best.d.user_id,
-      name: best.d.driver_name || 'Conductor MiTaxi',
-      phone: best.d.driver_phone || null,
-      rating: Number(best.d.driver_rating) || 4.9,
-      plate: best.d.plate || '—',
-      vehicle: best.d.vehicle_model || taxiVehicleName[variant],
-      live: true,
-    },
-  };
-};
-
-const freeTaxiDriver = async (userId) => {
-  if (!userId) return;
-  await supabase.from('taxi_driver_positions')
-    .update({ status: 'available', current_ride_ref: null, last_seen: new Date().toISOString() })
-    .eq('user_id', userId);
-};
-
-// Chat pasajero ↔ conductor: el mismo chat privado que usa la mensajería, así
-// el historial no se duplica si vuelven a coincidir en otro viaje.
-const ensureRideChat = async (passengerId, driverId) => {
-  if (!passengerId || !driverId || passengerId === driverId) return null;
-  try {
-    const { data: mine } = await supabase.from('chat_participants').select('chat_id').eq('user_id', passengerId);
-    const { data: theirs } = await supabase.from('chat_participants').select('chat_id').eq('user_id', driverId);
-    const mineIds = (mine || []).map(x => x.chat_id);
-    const common = mineIds.filter(id => (theirs || []).some(x => x.chat_id === id));
-    if (common.length) {
-      const { data: existing } = await supabase.from('chats')
-        .select('id').in('id', common).eq('type', 'private').limit(1).maybeSingle();
-      if (existing) return existing.id;
-    }
-    const { data: chat, error } = await supabase.from('chats')
-      .insert({ type: 'private', created_by: passengerId, created_at: new Date().toISOString(), updated_at: new Date().toISOString() })
-      .select('id').single();
-    if (error || !chat) return null;
-    await supabase.from('chat_participants').insert([
-      { chat_id: chat.id, user_id: passengerId },
-      { chat_id: chat.id, user_id: driverId },
-    ]);
-    return chat.id;
-  } catch (e) {
-    console.error('taxi ride chat:', e.message);
-    return null;
-  }
-};
-
-const taxiMediaOf = pos => ({
-  exterior: Array.isArray(pos?.photos_exterior) ? pos.photos_exterior : [],
-  interior: Array.isArray(pos?.photos_interior) ? pos.photos_interior : [],
-  video: pos?.video_url || null,
-});
-
-// Lee la ficha del conductor aunque la migración de fotos aún no esté pegada:
-// sin las columnas viejas el viaje en vivo debe seguir funcionando igual.
-const taxiPosRow = async (userId, columns, fallback) => {
-  let { data, error } = await supabase.from('taxi_driver_positions')
-    .select(columns).eq('user_id', userId).maybeSingle();
-  if (error && /column .* does not exist|Could not find the .* column/i.test(error.message || '')) {
-    ({ data } = await supabase.from('taxi_driver_positions')
-      .select(fallback).eq('user_id', userId).maybeSingle());
-  }
-  return data || null;
-};
-
 app.post('/api/taxi/request', auth, walletLimiter, async (req, res) => {
   try {
     const { origin, dest, type } = req.body;
-    const place = taxiPlace(origin), drop = taxiPlace(dest);
-    if (!place.address || !drop.address) return res.status(400).json({ message: 'origin y dest requeridos', code: 'VALIDATION_ERROR' });
-    const pinCheck = await checkPinForOperation(req.user.id, req.body?.pin);
-    if (!pinCheck.ok) return pinErrorResponse(res, pinCheck.code);
+    if (!origin || !dest) return res.status(400).json({ message: 'origin y dest requeridos', code: 'VALIDATION_ERROR' });
     // Un tipo desconocido no puede caer a 'basic': cobraría la tarifa de taxi
     // por un servicio que el usuario no pidió.
     const variant = ['moto', 'basic', 'premium', 'tow', 'moving', 'package'].includes(type) ? type : null;
@@ -7212,47 +6423,16 @@ app.post('/api/taxi/request', auth, walletLimiter, async (req, res) => {
     const tarifa = await readTariff('taxi', variant);
     if (!tarifa) return res.status(502).json({ message: 'Tarifa de taxi no disponible', code: 'TARIFF_UNAVAILABLE' });
 
+    const VEHICLE_NAME = { moto: 'Moto Honda', basic: 'Toyota Corolla', premium: 'SUV Toyota', tow: 'Camión grúa', moving: 'Camión de mudanza', package: 'Moto de reparto' };
     const rideId = safeRef('RIDE');
-
-    // Despacho real: se reserva el conductor disponible más cercano antes de
-    // escribir el viaje. La reserva es condicional a que siga 'available', así
-    // que dos pasajeros no pueden llevarse al mismo conductor.
-    let live = null;
-    if (place.lat != null && place.lng != null) {
-      const cand = await findNearestDriver(variant, { lat: place.lat, lng: place.lng });
-      if (cand) {
-        const { data: claimed } = await supabase.from('taxi_driver_positions')
-          .update({ status: 'busy', current_ride_ref: rideId, last_seen: new Date().toISOString() })
-          .eq('user_id', cand.driver.user_id).eq('status', 'available')
-          .select('user_id');
-        if (claimed?.length) live = cand;
-      }
-    }
-
-    // Los servicios al instante ya no inventan conductor: si nadie está en
-    // línea cerca, se dice con claridad y no se cobra nada. Grúa y mudanza
-    // siguen siendo programados, sin despacho por cercanía.
-    if (TAXI_ON_DEMAND.includes(variant) && !live) {
-      const sinGps = place.lat == null || place.lng == null;
-      return res.status(409).json(sinGps
-        ? { message: 'Activa la ubicación para buscar conductores cerca', code: 'NO_LOCATION' }
-        : { message: 'No hay conductores cerca ahora mismo. Inténtalo en unos minutos.', code: 'NO_DRIVERS_NEARBY' });
-    }
-
-    const driver = live ? live.driver : { name: 'Proveedor MiTaxi', phone: null, rating: 4.8, plate: '—', vehicle: taxiVehicleName[variant] || 'Toyota Corolla' };
-    const eta = live ? live.etaMin : Math.floor(Math.random() * 8) + 3;
-    if (live) driver.chat_id = await ensureRideChat(req.user.id, live.driver.user_id);
+    const driver = { name: 'Carlos Mba', phone: '+240 222 555', rating: 4.8, plate: 'GE-1234', vehicle: VEHICLE_NAME[variant] || 'Toyota Corolla' };
 
     // El viaje se escribe antes de cobrar: si no queda fila, no hay cargo.
     const { data: ride, error: rideError } = await supabase.from('taxi_rides').insert({
       ride_ref: rideId,
       user_id: req.user.id,
-      origin: place.address,
-      destination: drop.address,
-      origin_lat: place.lat,
-      origin_lng: place.lng,
-      dest_lat: drop.lat,
-      dest_lng: drop.lng,
+      origin,
+      destination: dest,
       ride_type: variant,
       fare: Number(tarifa.amount),
       status: 'searching',
@@ -7260,7 +6440,6 @@ app.post('/api/taxi/request', auth, walletLimiter, async (req, res) => {
     }).select().maybeSingle();
     if (rideError || !ride) {
       console.error('taxi_rides insert:', rideError?.message || 'sin fila insertada');
-      await freeTaxiDriver(live?.driver?.user_id);
       return res.status(502).json({ message: 'No se pudo registrar el viaje', code: 'RIDE_NOT_SAVED' });
     }
 
@@ -7268,34 +6447,23 @@ app.post('/api/taxi/request', auth, walletLimiter, async (req, res) => {
     if (!cargo.ok) {
       await supabase.from('taxi_rides').update({ status: 'cancelled', updated_at: new Date().toISOString() })
         .eq('id', ride.id).eq('charged_at', null);
-      await freeTaxiDriver(live?.driver?.user_id);
       return res.status(cargo.http || 400).json(cargo.code === 'INSUFFICIENT_BALANCE'
         ? { message: 'Saldo insuficiente', code: 'INSUFFICIENT_BALANCE' }
         : { message: 'No se pudo cobrar el viaje', code: cargo.code || 'CHARGE_FAILED' });
     }
 
-    // El rastro del cobro va en su propia escritura: si un día falta una
-    // columna accesoria (eta), el viaje no queda sin charged_at y cancelar
-    // sigue devolviendo el dinero.
     await supabase.from('taxi_rides')
       .update({ status: 'assigned', charged_at: new Date().toISOString(), journal_id: cargo.journal_id })
       .eq('id', ride.id);
-    await supabase.from('taxi_rides').update({ eta_minutes: eta }).eq('id', ride.id);
-    await logAudit(req.user.id, 'taxi_request', 'taxi', ride.id, { fare: Number(cargo.amount), variant, live_driver: !!live });
-    // Aviso al conductor en el acto para que el viaje aparezca sin esperar al
-    // próximo sondeo; la app sigue sondeando como respaldo.
-    if (live?.driver?.user_id) {
-      emitToUser(live.driver.user_id, { type: 'taxi_ride', role: 'new_ride', rideId, ts: Date.now() });
-    }
+    await logAudit(req.user.id, 'taxi_request', 'taxi', ride.id, { fare: Number(cargo.amount), variant });
 
     res.json({
       rideId,
       driver,
-      eta,
+      eta: Math.floor(Math.random() * 8) + 3,
       tarifa: Number(cargo.amount),
       type: variant,
       status: 'assigned',
-      live: !!live,
       balance: await readWalletBalance(req.user.id),
       journal_id: cargo.journal_id,
     });
@@ -7313,52 +6481,14 @@ app.get('/api/taxi/:rideId/status', auth, async (req, res) => {
       return res.status(404).json({ message: 'Viaje no encontrado', code: 'RIDE_NOT_FOUND' });
     }
 
-    // Estados del viaje en el vocabulario de la app; cualquier otro valor se
-    // conserva tal cual para no disfrazar un estado nuevo de 'processing'.
-    const RIDE_STATUS = {
-      searching: 'searching', assigned: 'matched', accepted: 'matched',
-      riding: 'riding', in_progress: 'riding', completed: 'completed', cancelled: 'cancelled',
-    };
-    const status = RIDE_STATUS[ride.status] || ride.status;
-
-    // Con conductor real la posición y el ETA salen de su último latido; el
-    // punto fijo queda solo para viajes simulados.
-    let eta = status === 'completed' || status === 'riding' ? 0 : 2;
-    let driverLocation = { lat: 3.75, lng: 8.78 };
-    let live = false;
-    let media = null;
-    let chatId = ride.driver?.chat_id || null;
-    if (ride.driver?.user_id) {
-      const pos = await taxiPosRow(ride.driver.user_id,
-        'lat, lng, last_seen, photos_exterior, photos_interior, video_url',
-        'lat, lng, last_seen');
-      if (pos) {
-        driverLocation = { lat: Number(pos.lat), lng: Number(pos.lng) };
-        live = true;
-        media = taxiMediaOf(pos);
-        if (status === 'matched' && ride.origin_lat != null && ride.origin_lng != null) {
-          const km = taxiDistanceKm({ lat: Number(ride.origin_lat), lng: Number(ride.origin_lng) }, driverLocation);
-          eta = km < 0.12 ? 0 : taxiEtaMin(km);
-        }
-      }
-      if (live && !chatId) {
-        chatId = await ensureRideChat(ride.user_id, ride.driver.user_id);
-        if (chatId) {
-          await supabase.from('taxi_rides')
-            .update({ driver: { ...ride.driver, chat_id: chatId } }).eq('id', ride.id);
-        }
-      }
-    }
-
-    res.json({
-      rideId: ride.ride_ref,
-      status,
-      eta,
-      driver_location: driverLocation,
-      live,
-      fare: ride.fare,
-      driver: ride.driver ? { ...ride.driver, chat_id: chatId } : ride.driver,
-      vehicle_media: media,
+    const status = sandboxStatus.includes(ride.status) ? ride.status : 'processing';
+    res.json({ 
+      rideId: ride.ride_ref, 
+      status, 
+      eta: status === 'completed' ? 0 : 2, 
+      driver_location: { lat: 3.75, lng: 8.78 }, 
+      fare: ride.fare, 
+      driver: ride.driver 
     });
   } catch (error) {
     console.error('Taxi status error:', error);
@@ -7389,12 +6519,6 @@ app.post('/api/taxi/:rideId/cancel', auth, async (req, res) => {
         ? { status: 'cancelled', refunded_at: new Date().toISOString(), updated_at: new Date().toISOString() }
         : { status: 'cancelled', updated_at: new Date().toISOString() })
       .eq('id', ride.id);
-    // Cancelar libera al conductor real en el acto: no debe quedarse 'busy'
-    // por un viaje que ya no existe.
-    await freeTaxiDriver(ride.driver?.user_id);
-    if (ride.driver?.user_id) {
-      emitToUser(ride.driver.user_id, { type: 'taxi_ride', role: 'cancelled', rideId: ride.ride_ref, ts: Date.now() });
-    }
     await logAudit(req.user.id, 'taxi_cancel', 'taxi', ride.id, { ride_ref: ride.ride_ref, reembolsado });
 
     res.json({ message: 'Viaje cancelado', rideId: req.params.rideId, reembolsado, balance: await readWalletBalance(req.user.id) });
@@ -7452,285 +6576,8 @@ app.get('/api/taxi/rides', auth, async (req, res) => {
   }
 });
 
-// ── Modo Conductor: posición real ──────────────────────────────────
-// El conductor comparte su GPS mientras está en línea. Solo él puede fijar
-// 'available'/'offline'; 'busy' lo pone el despacho al asignarle un viaje.
-app.post('/api/taxi/driver/heartbeat', auth, async (req, res) => {
-  try {
-    const body = req.body || {};
-    const lat = Number(body.lat), lng = Number(body.lng);
-    if (!Number.isFinite(lat) || Math.abs(lat) > 90 || !Number.isFinite(lng) || Math.abs(lng) > 180) {
-      return res.status(400).json({ message: 'Ubicación no válida', code: 'VALIDATION_ERROR' });
-    }
-    const vehicleType = TAXI_ON_DEMAND.includes(body.vehicle_type) ? body.vehicle_type : 'basic';
-    // Un conductor con viaje en curso sigue 'busy' aunque la app pida otra cosa.
-    const { data: prev } = await supabase.from('taxi_driver_positions')
-      .select('status, current_ride_ref').eq('user_id', req.user.id).maybeSingle();
-    const hasRide = !!(prev?.current_ride_ref && prev.status === 'busy');
-    const status = hasRide ? 'busy' : (body.status === 'offline' ? 'offline' : 'available');
-    const heading = Number(body.heading);
-
-    const { error } = await supabase.from('taxi_driver_positions').upsert({
-      user_id: req.user.id,
-      vehicle_type: vehicleType,
-      plate: typeof body.plate === 'string' ? body.plate.slice(0, 20) : null,
-      vehicle_model: typeof body.vehicle_model === 'string' ? body.vehicle_model.slice(0, 80) : null,
-      driver_name: typeof body.name === 'string' ? body.name.slice(0, 100) : null,
-      driver_phone: typeof body.phone === 'string' ? body.phone.slice(0, 30) : null,
-      driver_rating: Number.isFinite(Number(body.rating)) ? Math.min(5, Math.max(1, Number(body.rating))) : 4.9,
-      lat, lng,
-      heading: Number.isFinite(heading) ? heading : null,
-      status,
-      last_seen: new Date().toISOString(),
-    }, { onConflict: 'user_id' });
-    if (error) {
-      console.error('taxi driver heartbeat:', error.message);
-      return res.status(502).json({ message: 'No se pudo guardar la posición', code: 'POSITION_NOT_SAVED' });
-    }
-    // Con un viaje en curso, el latido llega al pasajero por el stream SSE:
-    // posición y ETA al instante, sin esperar su sondeo.
-    if (hasRide && prev?.current_ride_ref) {
-      try {
-        const { data: ride } = await supabase.from('taxi_rides')
-          .select('user_id, origin_lat, origin_lng').eq('ride_ref', prev.current_ride_ref).maybeSingle();
-        if (ride?.user_id) {
-          let eta = null;
-          if (ride.origin_lat != null && ride.origin_lng != null) {
-            const km = taxiDistanceKm({ lat: Number(ride.origin_lat), lng: Number(ride.origin_lng) }, { lat, lng });
-            eta = km < 0.12 ? 0 : taxiEtaMin(km);
-          }
-          emitToUser(ride.user_id, { type: 'taxi_ride', role: 'driver_position', rideId: prev.current_ride_ref, lat, lng, eta, ts: Date.now() });
-        }
-      } catch { /* el stream es un extra: el sondeo sigue funcionando */ }
-    }
-    res.json({ ok: true, status, current_ride: hasRide ? prev.current_ride_ref : null });
-  } catch (error) {
-    console.error('Taxi heartbeat error:', error);
-    res.status(500).json({ message: 'Error al enviar posición', code: 'INTERNAL_ERROR' });
-  }
-});
-
-app.post('/api/taxi/driver/offline', auth, async (req, res) => {
-  try {
-    await supabase.from('taxi_driver_positions')
-      .update({ status: 'offline', last_seen: new Date().toISOString() })
-      .eq('user_id', req.user.id).is('current_ride_ref', null);
-    res.json({ ok: true, status: 'offline' });
-  } catch (error) {
-    console.error('Taxi offline error:', error);
-    res.status(500).json({ message: 'Error al desconectarse', code: 'INTERNAL_ERROR' });
-  }
-});
-
-app.get('/api/taxi/driver/current', auth, async (req, res) => {
-  try {
-    const pos = await taxiPosRow(req.user.id,
-      'status, current_ride_ref, photos_exterior, photos_interior, video_url',
-      'status, current_ride_ref');
-    const media = taxiMediaOf(pos);
-    if (!pos?.current_ride_ref) return res.json({ ride: null, status: pos?.status || 'offline', media });
-    const { data: ride } = await supabase.from('taxi_rides')
-      .select('*').eq('ride_ref', pos.current_ride_ref).maybeSingle();
-    if (!ride || ['completed', 'cancelled'].includes(ride.status)) {
-      await freeTaxiDriver(req.user.id);
-      return res.json({ ride: null, status: 'available', media });
-    }
-    const chatId = ride.driver?.chat_id || await ensureRideChat(ride.user_id, req.user.id);
-    let passengerName = null;
-    const { data: passenger } = await supabase.from('users').select('full_name').eq('id', ride.user_id).maybeSingle();
-    if (passenger?.full_name) passengerName = passenger.full_name;
-    res.json({
-      status: pos.status,
-      media,
-      ride: {
-        rideId: ride.ride_ref,
-        status: ride.status,
-        origin: { address: ride.origin, lat: ride.origin_lat, lng: ride.origin_lng },
-        destination: { address: ride.destination, lat: ride.dest_lat, lng: ride.dest_lng },
-        ride_type: ride.ride_type,
-        fare: ride.fare,
-        passenger_name: passengerName,
-        chat_id: chatId,
-      },
-    });
-  } catch (error) {
-    console.error('Taxi driver current error:', error);
-    res.status(500).json({ message: 'Error al consultar el viaje', code: 'INTERNAL_ERROR' });
-  }
-});
-
-// El conductor marca llegada, inicio y fin. Solo el conductor asignado puede.
-app.post('/api/taxi/:rideId/driver-status', auth, async (req, res) => {
-  try {
-    const next = String(req.body?.status || '');
-    const NEXT_RIDE_STATUS = { arrived: 'assigned', riding: 'riding', completed: 'completed' };
-    if (!NEXT_RIDE_STATUS[next]) {
-      return res.status(400).json({ message: 'Estado no válido', code: 'VALIDATION_ERROR' });
-    }
-    const { data: ride } = await supabase.from('taxi_rides')
-      .select('*').eq('ride_ref', req.params.rideId).maybeSingle();
-    if (!ride) return res.status(404).json({ message: 'Viaje no encontrado', code: 'RIDE_NOT_FOUND' });
-    if (ride.driver?.user_id !== req.user.id) {
-      return res.status(403).json({ message: 'Este viaje no es tuyo', code: 'FORBIDDEN' });
-    }
-    await supabase.from('taxi_rides')
-      .update({ status: NEXT_RIDE_STATUS[next], updated_at: new Date().toISOString() })
-      .eq('id', ride.id);
-    if (next === 'completed') {
-      await freeTaxiDriver(req.user.id);
-    } else {
-      await supabase.from('taxi_driver_positions')
-        .update({ status: 'busy', last_seen: new Date().toISOString() }).eq('user_id', req.user.id);
-    }
-    await logAudit(req.user.id, 'taxi_driver_status', 'taxi', ride.id, { ride_ref: ride.ride_ref, status: next });
-    emitToUser(ride.user_id, { type: 'taxi_ride', role: 'status', rideId: ride.ride_ref, status: NEXT_RIDE_STATUS[next], ts: Date.now() });
-    res.json({ ok: true, status: NEXT_RIDE_STATUS[next] });
-  } catch (error) {
-    console.error('Taxi driver status error:', error);
-    res.status(500).json({ message: 'Error al actualizar el viaje', code: 'INTERNAL_ERROR' });
-  }
-});
-
-// Conductores en línea cerca del pasajero, con distancia y ETA. No se expone
-// nombre ni teléfono: eso solo llega al asignarse el viaje.
-app.get('/api/taxi/nearby', auth, async (req, res) => {
-  try {
-    const lat = Number(req.query.lat), lng = Number(req.query.lng);
-    if (!Number.isFinite(lat) || !Number.isFinite(lng)) {
-      return res.status(400).json({ message: 'lat y lng requeridos', code: 'VALIDATION_ERROR' });
-    }
-    const type = TAXI_ON_DEMAND.includes(req.query.type) ? req.query.type : null;
-    const since = new Date(Date.now() - TAXI_DRIVER_TTL_SEC * 1000).toISOString();
-    let query = supabase.from('taxi_driver_positions')
-      .select('vehicle_type, lat, lng, heading')
-      .eq('status', 'available').gte('last_seen', since).limit(50);
-    if (type) query = query.eq('vehicle_type', type);
-    const { data, error } = await query;
-    if (error) return res.status(502).json({ message: 'Flota no disponible', code: 'DRIVERS_UNAVAILABLE' });
-    const center = { lat, lng };
-    const drivers = (data || [])
-      .map(d => ({ type: d.vehicle_type, lat: Number(d.lat), lng: Number(d.lng), heading: d.heading == null ? null : Number(d.heading) }))
-      .map(d => ({ ...d, km: taxiDistanceKm(center, d) }))
-      .filter(d => d.km <= TAXI_MAX_PICKUP_KM)
-      .sort((a, b) => a.km - b.km)
-      .slice(0, 10)
-      .map(d => ({ type: d.type, lat: d.lat, lng: d.lng, heading: d.heading, distance_km: Number(d.km.toFixed(2)), eta_min: taxiEtaMin(d.km) }));
-    res.json({ drivers, ttl_sec: TAXI_DRIVER_TTL_SEC });
-  } catch (error) {
-    console.error('Taxi nearby error:', error);
-    res.status(500).json({ message: 'Error al buscar conductores', code: 'INTERNAL_ERROR' });
-  }
-});
-
-// Fotos del coche (hasta 3 exteriores y 3 interiores) y un vídeo corto. Van en
-// la ficha del conductor y el pasajero las ve al asignarse el viaje.
-const TAXI_MEDIA_LIMITS = { exterior: 12 * 1024 * 1024, interior: 12 * 1024 * 1024, video: 40 * 1024 * 1024 };
-
-const taxiStoragePath = url => {
-  const marker = '/chat-files/';
-  const i = typeof url === 'string' ? url.indexOf(marker) : -1;
-  return i >= 0 ? decodeURIComponent(url.slice(i + marker.length)) : null;
-};
-
-app.post('/api/taxi/driver/media', auth, async (req, res) => {
-  try {
-    const { fields, file } = await new Promise((resolve, reject) => {
-      const busboy = require('busboy');
-      const bb = busboy({ headers: req.headers, limits: { files: 1, fileSize: 45 * 1024 * 1024 } });
-      const fields = {};
-      let file = null;
-      bb.on('field', (k, v) => { fields[k] = v; });
-      bb.on('file', (name, stream, info) => {
-        const chunks = [];
-        stream.on('data', c => chunks.push(c));
-        stream.on('limit', () => reject(new Error('FILE_TOO_LARGE')));
-        stream.on('end', () => {
-          file = { buffer: Buffer.concat(chunks), mime: info.mimeType || 'application/octet-stream', name: info.filename || `${name}_${Date.now()}` };
-        });
-      });
-      bb.on('close', () => resolve({ fields, file }));
-      bb.on('error', reject);
-      req.pipe(bb);
-    });
-
-    const slot = String(fields.slot || '');
-    if (!TAXI_MEDIA_LIMITS[slot]) return res.status(400).json({ message: 'slot no válido', code: 'VALIDATION_ERROR' });
-    if (!file?.buffer?.length) return res.status(400).json({ message: 'Archivo vacío o no recibido', code: 'VALIDATION_ERROR' });
-    if (file.buffer.length > TAXI_MEDIA_LIMITS[slot]) return res.status(413).json({ message: 'Archivo demasiado grande', code: 'FILE_TOO_LARGE' });
-    const isVideo = file.mime.startsWith('video/');
-    if (slot === 'video' ? !isVideo : !file.mime.startsWith('image/')) {
-      return res.status(400).json({ message: slot === 'video' ? 'El vídeo debe ser un archivo de vídeo' : 'La foto debe ser una imagen', code: 'VALIDATION_ERROR' });
-    }
-
-    const ext = (file.name.split('.').pop() || (isVideo ? 'mp4' : 'jpg'))
-      .toLowerCase().replace(/[^a-z0-9]/g, '').slice(0, 5) || (isVideo ? 'mp4' : 'jpg');
-    const path = `taxi-vehicles/${req.user.id}/${slot}_${Date.now()}.${ext}`;
-    const { error: upErr } = await supabase.storage.from('chat-files')
-      .upload(path, file.buffer, { contentType: file.mime, upsert: false });
-    if (upErr) {
-      console.error('taxi media upload:', upErr.message);
-      return res.status(502).json({ message: 'No se pudo subir el archivo', code: 'UPLOAD_FAILED' });
-    }
-    const { data: urlData } = supabase.storage.from('chat-files').getPublicUrl(path);
-    const url = urlData?.publicUrl || '';
-
-    const { data: pos } = await supabase.from('taxi_driver_positions')
-      .select('photos_exterior, photos_interior, video_url').eq('user_id', req.user.id).maybeSingle();
-    const media = taxiMediaOf(pos);
-    if (slot === 'video') media.video = url;
-    else media[slot] = [...media[slot].filter(u => u !== url), url].slice(-3);
-
-    const patch = { photos_exterior: media.exterior, photos_interior: media.interior, video_url: media.video };
-    let error = null;
-    if (pos) {
-      ({ error } = await supabase.from('taxi_driver_positions').update(patch).eq('user_id', req.user.id));
-    } else {
-      // lat/lng son obligatorios en la tabla: la ficha nace desconectada y sin
-      // posición; el primer latido la coloca de verdad.
-      ({ error } = await supabase.from('taxi_driver_positions')
-        .insert({ user_id: req.user.id, status: 'offline', lat: 0, lng: 0, last_seen: new Date().toISOString(), ...patch }));
-    }
-    if (error) throw error;
-    res.json({ url, slot, vehicle_media: media });
-  } catch (e) {
-    if (e.message === 'FILE_TOO_LARGE') return res.status(413).json({ message: 'Archivo demasiado grande', code: 'FILE_TOO_LARGE' });
-    console.error('Taxi media upload:', e.message);
-    res.status(500).json({ message: 'Error al subir el archivo', code: 'INTERNAL_ERROR' });
-  }
-});
-
-app.delete('/api/taxi/driver/media', auth, async (req, res) => {
-  try {
-    const slot = String(req.body?.slot || req.query.slot || '');
-    const url = typeof req.body?.url === 'string' ? req.body.url : (typeof req.query.url === 'string' ? req.query.url : null);
-    if (!TAXI_MEDIA_LIMITS[slot]) return res.status(400).json({ message: 'slot no válido', code: 'VALIDATION_ERROR' });
-    const { data: pos } = await supabase.from('taxi_driver_positions')
-      .select('photos_exterior, photos_interior, video_url').eq('user_id', req.user.id).maybeSingle();
-    if (!pos) return res.json({ ok: true, slot, vehicle_media: taxiMediaOf(null) });
-    const media = taxiMediaOf(pos);
-    if (slot === 'video') media.video = null;
-    else media[slot] = url ? media[slot].filter(u => u !== url) : [];
-    const { error } = await supabase.from('taxi_driver_positions')
-      .update({ photos_exterior: media.exterior, photos_interior: media.interior, video_url: media.video })
-      .eq('user_id', req.user.id);
-    if (error) throw error;
-    let removed = [];
-    if (slot === 'video') removed = [pos.video_url];
-    else if (url) removed = [url];
-    else removed = (slot === 'exterior' ? pos.photos_exterior : pos.photos_interior) || [];
-    const paths = (removed || []).map(taxiStoragePath).filter(Boolean);
-    if (paths.length) {
-      try { await supabase.storage.from('chat-files').remove(paths); } catch { /* el archivo huérfano no bloquea */ }
-    }
-    res.json({ ok: true, slot, vehicle_media: media });
-  } catch (e) {
-    console.error('Taxi media delete:', e.message);
-    res.status(500).json({ message: 'Error al quitar el archivo', code: 'INTERNAL_ERROR' });
-  }
-});
-
-// Alta de conductor: la solicitud se registra como orden de servicio (importe 0:
-// no mueve dinero) y el operador
+// Alta de conductor. No existe flota que asignar todavía, así que la solicitud
+// se registra como orden de servicio (importe 0: no mueve dinero) y el operador
 // la revisa desde service_orders. Sin fila no hay solicitud: antes la app
 // confirmaba el alta con solo haber llamado a la ruta.
 app.post('/api/taxi/drivers/register', auth, async (req, res) => {
@@ -7878,9 +6725,6 @@ app.post('/api/insurance/contract', auth, walletLimiter, async (req, res) => {
     if (!insurance_type || !coverage_amount || !duration_months) {
       return res.status(400).json({ message: 'Datos incompletos para contratar' });
     }
-
-    const pinCheck = await checkPinForOperation(req.user.id, req.body?.pin);
-    if (!pinCheck.ok) return pinErrorResponse(res, pinCheck.code);
 
     // Verificar saldo
     const { data: wallet } = await supabase
@@ -8272,9 +7116,6 @@ app.post('/api/seguros/solicitar', auth, walletLimiter, async (req, res) => {
   if (!companyId || !producto) return res.status(400).json({ message: 'companyId y producto requeridos', code: 'VALIDATION_ERROR' });
   if (!ASEGURADORAS.some(a => a.id === companyId)) return res.status(400).json({ message: 'Aseguradora no encontrada', code: 'COMPANY_NOT_FOUND' });
 
-  const pinCheck = await checkPinForOperation(req.user.id, req.body?.pin);
-  if (!pinCheck.ok) return pinErrorResponse(res, pinCheck.code);
-
   const ref = String(external_id || '').trim() || safeRef('POL');
   const { data, error } = await supabase.rpc('insurance_take_out', {
     p_user_id: req.user.id,
@@ -8345,1140 +7186,6 @@ app.post('/api/seguros/polizas/:policyId/siniestros', auth, async (req, res) => 
 
   await logAudit(req.user.id, 'insurance_claim', 'seguros', claim.id, { policy_ref: pol.policy_ref, amount_claimed: reclamado });
   res.status(201).json({ ...claim, message: 'Siniestro registrado. La aseguradora lo revisará.' });
-});
-
-// ════════════════════════════════════════════════════════════════════
-// DJANGUE — tandas de ahorro rotativo
-// ════════════════════════════════════════════════════════════════════
-// Esquema: migrations/EJECUTAR_TODO_EN_UN_PASO.sql (djangue_groups,
-// djangue_members, djangue_contributions, djangue_penalties, djangue_payouts,
-// djangue_wallets, djangue_notifications). El dinero no se inventa aqui: cada
-// cuota se debita con ledger_post y cada entrega se abona con otro asiento
-// balanceado contra SYS-SUSPENSE, que es donde queda el pozo mientras se reparte.
-
-const DJ_FRECUENCIAS = {
-  daily:   { dias: 1,   etiqueta: 'diaria' },
-  weekly:  { dias: 7,   etiqueta: 'semanal' },
-  monthly: { dias: 30,  etiqueta: 'mensual' },
-  annual:  { dias: 365, etiqueta: 'anual' },
-};
-
-const djNum = (v) => Number(v || 0);
-const djFrecuencia = (f) => DJ_FRECUENCIAS[String(f || '').toLowerCase()] || null;
-const djFechaFin = (frecuencia, desde) => {
-  const dias = (djFrecuencia(frecuencia) || DJ_FRECUENCIAS.monthly).dias;
-  return new Date(new Date(desde || Date.now()).getTime() + dias * 86400000);
-};
-const djSoloDigitos = (v) => String(v || '').replace(/\D/g, '');
-
-// Las rutas existen antes que el SQL en algunos entornos: si falta una tabla se
-// responde 502 con un codigo propio en vez de un 500 mudo, para saber que hay
-// que pegar el esquema.
-const djFaltaEsquema = (error) =>
-  /relation .* does not exist|no existe la relaci[oó]n|Could not find the table/i.test(String(error && error.message || ''));
-const djFalloEsquema = (res, error) => {
-  if (djFaltaEsquema(error)) {
-    res.status(502).json({ message: 'El esquema de djangue no esta en la base', code: 'DJANGUE_SCHEMA' });
-    return true;
-  }
-  return false;
-};
-
-// Las funciones transaccionales de ciclo lanzan 'CODIGO: mensaje'. Se traduce el
-// codigo a un HTTP estable para que el movil pueda distinguir consentimiento,
-// ciclo activo, roster bloqueado, etc. sin parsear texto libre.
-const DJ_RPC_HTTP = {
-  FORBIDDEN: 403,
-  GROUP_NOT_FOUND: 404, CHAT_NOT_FOUND: 404, USER_NOT_FOUND: 404, INVITATION_NOT_FOUND: 404,
-  CONSENT_REQUIRED: 409, QUOTE_CHANGED: 409, CONSENT_TERMS_LOCKED: 409, CYCLE_ACTIVE: 409, ROSTER_LOCKED: 409, POT_INCOMPLETE: 409,
-  PAYOUT_PENDING: 409, CYCLE_NOT_COMPLETED: 409, DECISIONS_PENDING: 409, NOT_ENOUGH_MEMBERS: 409,
-  GROUP_FULL: 409, ALREADY_MEMBER: 409, INVITATION_CLOSED: 409, DEBTS_PENDING: 409, DJANGUE_EXIT_REQUIRED: 409,
-  BENEFICIARY_DOES_NOT_PAY: 400, GROUP_NOT_ACTIVE: 400, VALIDATION_ERROR: 400,
-  NOTHING_TO_PAY: 400, NO_BENEFICIARY: 400, INSUFFICIENT_BALANCE: 400,
-  CHARGE_FAILED: 502, PAYOUT_FAILED: 502,
-};
-const djRpcFail = (res, error) => {
-  if (djFalloEsquema(res, error)) return;
-  const msg = String((error && error.message) || '');
-  const code = msg.split(':')[0].trim();
-  const sinSaldo = /saldo insuficiente/i.test(msg);
-  const http = sinSaldo ? 400 : (DJ_RPC_HTTP[code] || 500);
-  const finalCode = sinSaldo ? 'INSUFFICIENT_BALANCE' : (DJ_RPC_HTTP[code] ? code : 'DJANGUE_ERROR');
-  res.status(http).json({
-    message: msg.includes(':') ? msg.slice(msg.indexOf(':') + 1).trim() : msg,
-    code: finalCode,
-  });
-};
-
-// Devuelve el djangue activo ligado a un chat, o null. Si el esquema no esta,
-// se trata como chat normal (null) para no romper grupos clasicos.
-const djGrupoPorChat = async (chatId) => {
-  const { data, error } = await supabase
-    .from('djangue_groups').select('id, owner_id, secretary_id, status, chat_group_id')
-    .eq('chat_group_id', chatId).neq('status', 'archived').maybeSingle();
-  if (error) { if (djFaltaEsquema(error)) return null; throw error; }
-  return data || null;
-};
-
-// Aviso de djangue por SSE + push. La fila en djangue_notifications la inserta
-// la funcion transaccional; aqui solo se empuja al dispositivo del usuario.
-const djPush = async (userId, { title, body, groupId, cycleId, subtype, invitationId }) => {
-  const payload = {
-    type: 'djangue_notification',
-    notificationType: 'djangue',
-    subtype: subtype || null,
-    groupId,
-    cycleId: cycleId || null,
-    invitationId: invitationId || null,
-    title,
-    body,
-  };
-  try { emitToUser(userId, payload); } catch { /* SSE best-effort */ }
-  try { await sendPushToUser(userId, payload); } catch { /* push best-effort */ }
-};
-
-const djUsuarios = async (ids) => {
-  const limpios = [...new Set((ids || []).filter(Boolean))];
-  if (!limpios.length) return {};
-  const { data } = await supabase.from('users').select('id, full_name, phone, avatar_url').in('id', limpios);
-  return Object.fromEntries((data || []).map(u => [u.id, u]));
-};
-
-const djBuscarUsuarioPorTelefono = async (telefono) => {
-  const digitos = djSoloDigitos(telefono);
-  if (digitos.length < 6) return null;
-  const cola = digitos.slice(-9);
-  const { data } = await supabase.from('users').select('id, full_name, phone, avatar_url')
-    .like('phone', `%${cola}`).limit(5);
-  const fila = (data || []).find(u => djSoloDigitos(u.phone).slice(-9) === cola);
-  return fila || null;
-};
-
-// Carga todo lo que necesitan el detalle, el pago y las vistas de rol.
-const djCargar = async (userId, groupId) => {
-  const { data: grupo, error } = await supabase.from('djangue_groups').select('*').eq('id', groupId).maybeSingle();
-  if (error) throw Object.assign(new Error(error.message), { djSchema: djFaltaEsquema(error) });
-  if (!grupo) return null;
-
-  const [{ data: miembros }, { data: wallet }, { data: contribuciones }, { data: pagos }, { data: moras }] = await Promise.all([
-    supabase.from('djangue_members').select('*').eq('group_id', groupId).order('turn_order', { ascending: true }),
-    supabase.from('djangue_wallets').select('*').eq('group_id', groupId).maybeSingle(),
-    supabase.from('djangue_contributions').select('*').eq('group_id', groupId).order('created_at', { ascending: true }),
-    supabase.from('djangue_payouts').select('*').eq('group_id', groupId).order('created_at', { ascending: true }),
-    supabase.from('djangue_penalties').select('*').eq('group_id', groupId),
-  ]);
-
-  const filas = miembros || [];
-  const activos = filas.filter(m => m.status !== 'removed');
-  const usuarios = await djUsuarios(filas.map(m => m.user_id));
-  const miFila = filas.find(m => m.user_id === userId) || null;
-  const miRol = miFila && miFila.status !== 'removed'
-    ? grupo.owner_id === userId ? 'owner' : grupo.secretary_id === userId ? 'secretary' : 'member'
-    : 'visitante';
-  const beneficiario = activos.find(m => Number(m.turn_order) === Number(grupo.current_turn)) || null;
-  const turnoActual = Number(grupo.current_turn) || 1;
-  const delTurno = (contribuciones || []).filter(c => Number(c.turn_number) === turnoActual && c.cycle_id === grupo.current_cycle_id);
-
-  return {
-    grupo,
-    miembros: filas,
-    activos,
-    usuarios,
-    wallet: wallet || null,
-    contribuciones: contribuciones || [],
-    pagos: pagos || [],
-    moras: moras || [],
-    miFila,
-    miRol,
-    beneficiario,
-    turnoActual,
-    delTurno,
-  };
-};
-
-const djPozoEsperado = (grupo, activos) => {
-  // El beneficiario del turno no aporta: recibe la cuota de los demas.
-  const aportantes = Math.max(0, activos.length - 1);
-  return roundAmount(djNum(grupo.quota_amount) * aportantes);
-};
-
-// GET /api/djangue/my-list — va antes que /:id para que no lo capture el comodin.
-app.get('/api/djangue/my-list', auth, async (req, res) => {
-  try {
-    const uid = req.user.id;
-    const { data: filas, error } = await supabase.from('djangue_members').select('*').eq('user_id', uid).neq('status', 'removed');
-    if (error) { if (djFalloEsquema(res, error)) return; return res.status(502).json({ message: 'No se pudieron leer tus djangues', code: 'DJANGUE_UNAVAILABLE' }); }
-    const ids = (filas || []).map(f => f.group_id);
-    if (!ids.length) return res.json({ admin: [], member: [] });
-
-    const [{ data: grupos }, { data: miembros }, { data: wallets }, { data: contribs }] = await Promise.all([
-      supabase.from('djangue_groups').select('*').in('id', ids),
-      supabase.from('djangue_members').select('group_id,user_id,turn_order,status').in('group_id', ids),
-      supabase.from('djangue_wallets').select('group_id,balance,currency').in('group_id', ids),
-      supabase.from('djangue_contributions').select('group_id,user_id,turn_number,status,cycle_id').in('group_id', ids),
-    ]);
-
-    const admin = [], member = [];
-    for (const g of grupos || []) {
-      const propios = (miembros || []).filter(m => m.group_id === g.id && m.status !== 'removed');
-      const wallet = (wallets || []).find(w => w.group_id === g.id);
-      const turno = Number(g.current_turn) || 1;
-      const beneficiario = propios.find(m => Number(m.turn_order) === turno);
-      const mio = propios.find(m => m.user_id === uid);
-      const pagada = (contribs || []).some(c => c.group_id === g.id && c.cycle_id === g.current_cycle_id && c.user_id === uid && Number(c.turn_number) === turno && c.status === 'paid');
-      const rol = g.owner_id === uid ? 'owner' : g.secretary_id === uid ? 'secretary' : 'member';
-      const fila = {
-        id: g.id,
-        name: g.name,
-        logo_url: g.logo_url,
-        frequency: g.frequency,
-        quota_amount: djNum(g.quota_amount),
-        currency: g.currency,
-        my_role: rol,
-        my_turn_order: mio ? Number(mio.turn_order) : null,
-        current_turn: turno,
-        total_turns: Number(g.total_turns) || 0,
-        is_my_turn: !!beneficiario && beneficiario.user_id === uid,
-        paid_current_turn: pagada,
-        my_paid_this_turn: pagada,
-        member_count: propios.length,
-        wallet_balance: wallet ? djNum(wallet.balance) : 0,
-        next_payout_at: g.next_payout_at,
-        status: g.status,
-      };
-      (rol === 'owner' || rol === 'secretary' ? admin : member).push(fila);
-    }
-    res.json({ admin, member });
-  } catch (e) {
-    res.status(500).json({ message: e.message });
-  }
-});
-
-// GET /api/djangues — directorio plano de MIS tandas con mi papel en cada una.
-// No se listan las tandas ajenas: cualquiera podria leer nombres y telefonos.
-app.get('/api/djangues', auth, async (req, res) => {
-  try {
-    const uid = req.user.id;
-    const { data: mias, error: errMias } = await supabase.from('djangue_members')
-      .select('group_id').eq('user_id', uid).neq('status', 'removed');
-    if (errMias) { if (djFalloEsquema(res, errMias)) return; return res.status(502).json({ message: 'No se pudieron listar los djangues', code: 'DJANGUE_UNAVAILABLE' }); }
-    const ids = [...new Set((mias || []).map(m => m.group_id))];
-    if (!ids.length) return res.json([]);
-
-    const { data: grupos, error } = await supabase.from('djangue_groups').select('*')
-      .in('id', ids).order('created_at', { ascending: false });
-    if (error) { if (djFalloEsquema(res, error)) return; return res.status(502).json({ message: 'No se pudieron listar los djangues', code: 'DJANGUE_UNAVAILABLE' }); }
-
-    const [{ data: miembros }, { data: wallets }, { data: contribs }] = await Promise.all([
-      supabase.from('djangue_members').select('group_id,user_id,turn_order,status').in('group_id', ids),
-      supabase.from('djangue_wallets').select('group_id,balance,currency').in('group_id', ids),
-      supabase.from('djangue_contributions').select('group_id,user_id,turn_number,status,cycle_id').in('group_id', ids),
-    ]);
-
-    const salida = (grupos || []).map(g => {
-      const propios = (miembros || []).filter(m => m.group_id === g.id && m.status !== 'removed');
-      const wallet = (wallets || []).find(w => w.group_id === g.id);
-      const turno = Number(g.current_turn) || 1;
-      const beneficiario = propios.find(m => Number(m.turn_order) === turno);
-      const mio = propios.find(m => m.user_id === uid);
-      const rol = g.owner_id === uid ? 'owner' : g.secretary_id === uid ? 'secretary' : mio ? 'member' : 'visitante';
-      return {
-        id: g.id,
-        name: g.name,
-        description: g.description,
-        logo_url: g.logo_url,
-        frequency: g.frequency,
-        quota_amount: djNum(g.quota_amount),
-        currency: g.currency,
-        status: g.status,
-        current_turn: turno,
-        total_turns: Number(g.total_turns) || 0,
-        next_payout_at: g.next_payout_at,
-        wallet_balance: wallet ? djNum(wallet.balance) : 0,
-        member_count: propios.length,
-        my_role: rol,
-        my_turn_order: mio ? Number(mio.turn_order) : null,
-        my_paid_this_turn: (contribs || []).some(c => c.group_id === g.id && c.cycle_id === g.current_cycle_id && c.user_id === uid && Number(c.turn_number) === turno && c.status === 'paid'),
-        is_my_turn: !!beneficiario && beneficiario.user_id === uid,
-      };
-    });
-    res.json(salida);
-  } catch (e) {
-    res.status(500).json({ message: e.message });
-  }
-});
-
-// POST /api/djangue — crear la tanda. El dueno entra como primer turno.
-app.post('/api/djangue', auth, async (req, res) => {
-  try {
-    const uid = req.user.id;
-    const { name, description, frequency, quota_amount, max_members, secretary_phone, logo_url } = req.body || {};
-    const freq = djFrecuencia(frequency);
-    const quota = roundAmount(djNum(quota_amount));
-    const maxMiembros = Number(max_members) || 12;
-    if (!String(name || '').trim()) return res.status(400).json({ message: 'El nombre es obligatorio', code: 'VALIDATION_ERROR' });
-    if (!freq) return res.status(400).json({ message: 'Frecuencia no valida', code: 'VALIDATION_ERROR' });
-    if (!(quota > 0)) return res.status(400).json({ message: 'La cuota debe ser mayor que cero', code: 'VALIDATION_ERROR' });
-    if (maxMiembros < 2 || maxMiembros > 50) return res.status(400).json({ message: 'El maximo de integrantes va de 2 a 50', code: 'VALIDATION_ERROR' });
-
-    let secretario = null;
-    if (secretary_phone && String(secretary_phone).trim()) {
-      secretario = await djBuscarUsuarioPorTelefono(secretary_phone);
-      if (!secretario) return res.status(400).json({ message: 'No hay ningun usuario con ese telefono', code: 'SECRETARY_NOT_FOUND' });
-      if (secretario.id === uid) secretario = null;
-    }
-
-    if (req.body?.accept_terms !== true) {
-      return res.status(409).json({ code: 'CONSENT_REQUIRED', message: 'Acepta los términos del djangue antes de crearlo' });
-    }
-    const { data: result, error } = await supabase.rpc('dj_create_group', {
-      p_owner_id: uid, p_name: String(name).trim(), p_frequency: String(frequency).toLowerCase(),
-      p_quota: quota, p_max_members: maxMiembros, p_secretary_id: secretario?.id || null,
-      p_description: description ? String(description).trim() : null, p_logo_url: logo_url ? String(logo_url) : null,
-    });
-    if (error) return djRpcFail(res, error);
-    const grupo = result.group;
-    if (secretario && result.invitation) {
-      await djPush(secretario.id, {
-        title: 'Invitación a Djangue', body: `Te invitaron a ${grupo.name}. Acepta los términos para entrar.`,
-        groupId: grupo.id, cycleId: grupo.current_cycle_id, subtype: 'invitation', invitationId: result.invitation.id,
-      });
-    }
-    await logAudit(uid, 'djangue_create', 'djangue', grupo.id, { quota, frequency, max_members: maxMiembros });
-    res.status(201).json({ ...grupo, group: grupo, invitation: result.invitation });
-  } catch (e) {
-    res.status(500).json({ message: e.message });
-  }
-});
-
-// GET /api/djangue/:id — detalle completo (lo comparten detalle, chat-info, pagos y ajustes).
-app.get('/api/djangue/:id', auth, async (req, res) => {
-  try {
-    const d = await djCargar(req.user.id, req.params.id);
-    if (!d) return res.status(404).json({ message: 'Djangue no encontrado', code: 'GROUP_NOT_FOUND' });
-    if (d.miRol === 'visitante') return res.status(403).json({ message: 'No participas en este djangue', code: 'FORBIDDEN' });
-    const g = d.grupo;
-    const pagadas = d.contribuciones.filter(c => c.status === 'paid');
-    const pagadasTurno = d.delTurno.filter(c => c.status === 'paid');
-    res.json({
-      ...g,
-      quota_amount: djNum(g.quota_amount),
-      total_turns: Number(g.total_turns) || 0,
-      current_turn: d.turnoActual,
-      my_role: d.miRol,
-      my_turn_number: d.miFila ? d.miFila.turn_order : null,
-      is_my_turn: !!d.beneficiario && d.beneficiario.user_id === req.user.id,
-      wallet: {
-        balance: d.wallet ? djNum(d.wallet.balance) : 0,
-        currency: (d.wallet && d.wallet.currency) || g.currency || 'XAF',
-      },
-      members: d.miembros.filter(m => m.status !== 'removed').map(m => ({
-        id: m.id,
-        user_id: m.user_id,
-        turn_order: m.turn_order,
-        turn_number: m.turn_order,
-        status: m.status,
-        users: d.usuarios[m.user_id] || null,
-      })),
-      current_turn_contributions: d.delTurno.map(c => ({
-        id: c.id,
-        status: c.status,
-        amount: djNum(c.amount),
-        user_id: c.user_id,
-        justification_note: c.justification_note || null,
-        djangue_members: { user_id: c.user_id, turn_number: c.turn_number },
-      })),
-      paid_count: pagadas.length,
-      paid_count_this_turn: pagadasTurno.length,
-      total_paid_this_turn: roundAmount(pagadasTurno.reduce((s, c) => s + djNum(c.amount), 0)),
-      expected_total_this_turn: djPozoEsperado(g, d.activos),
-    });
-  } catch (e) {
-    if (e.djSchema) return res.status(502).json({ message: 'El esquema de djangue no esta en la base', code: 'DJANGUE_SCHEMA' });
-    res.status(500).json({ message: e.message });
-  }
-});
-
-// PATCH /api/djangue/:id — ajustes. Lo financiero se cierra en cuanto hay un pago.
-app.patch('/api/djangue/:id', auth, async (req, res) => {
-  try {
-    const d = await djCargar(req.user.id, req.params.id);
-    if (!d) return res.status(404).json({ message: 'Djangue no encontrado', code: 'GROUP_NOT_FOUND' });
-    if (d.miRol !== 'owner' && d.miRol !== 'secretary') return res.status(403).json({ message: 'Solo el administrador puede cambiar el djangue', code: 'FORBIDDEN' });
-
-    const b = req.body || {};
-    const parche = {};
-    if (b.name !== undefined) {
-      if (!String(b.name).trim()) return res.status(400).json({ message: 'El nombre no puede quedar vacio', code: 'VALIDATION_ERROR' });
-      parche.name = String(b.name).trim();
-    }
-    if (b.slogan !== undefined) parche.slogan = b.slogan ? String(b.slogan) : null;
-    if (b.description !== undefined) parche.description = b.description ? String(b.description) : null;
-    if (b.logo_url !== undefined) parche.logo_url = b.logo_url ? String(b.logo_url) : null;
-    if (['quota_amount', 'frequency', 'max_members', 'penalty_percent'].some(key => b[key] !== undefined && String(b[key]) !== String(d.grupo[key]))) {
-      return res.status(409).json({ code: 'CONSENT_TERMS_LOCKED', message: 'Las condiciones aceptadas no se pueden cambiar' });
-    }
-    if (b.notification_days_before !== undefined) parche.notification_days_before = Math.max(0, Number(b.notification_days_before) || 0);
-    if (b.notification_final_days !== undefined) parche.notification_final_days = Math.max(0, Number(b.notification_final_days) || 0);
-    if (b.status === 'active' || b.status === 'paused') parche.status = b.status;
-    // Un ciclo completado o archivado no se reactiva por PATCH: para seguir hay
-    // que iniciar el proximo ciclo con las decisiones de cada integrante.
-    if (b.status === 'active' && (d.grupo.status === 'completed' || d.grupo.status === 'archived')) {
-      return res.status(409).json({ message: 'Usa «iniciar próximo ciclo» para continuar', code: 'CYCLE_COMPLETED' });
-    }
-
-    const yaPago = d.contribuciones.some(c => c.status === 'paid');
-    if (!yaPago) {
-      if (b.frequency !== undefined) {
-        if (!djFrecuencia(b.frequency)) return res.status(400).json({ message: 'Frecuencia no valida', code: 'VALIDATION_ERROR' });
-        parche.frequency = String(b.frequency).toLowerCase();
-      }
-      if (b.quota_amount !== undefined) {
-        if (!(djNum(b.quota_amount) > 0)) return res.status(400).json({ message: 'La cuota debe ser mayor que cero', code: 'VALIDATION_ERROR' });
-        parche.quota_amount = roundAmount(djNum(b.quota_amount));
-      }
-      if (b.max_members !== undefined) {
-        const max = Number(b.max_members);
-        if (max < d.activos.length) return res.status(400).json({ message: `Ya hay ${d.activos.length} integrantes`, code: 'MAX_MEMBERS' });
-        if (max > 50) return res.status(400).json({ message: 'El maximo es 50', code: 'VALIDATION_ERROR' });
-        parche.max_members = max;
-      }
-    }
-    parche.updated_at = new Date().toISOString();
-
-    const { data, error } = await supabase.from('djangue_groups').update(parche).eq('id', d.grupo.id).select('*').maybeSingle();
-    if (error) return djRpcFail(res, error);
-    await logAudit(req.user.id, 'djangue_update', 'djangue', d.grupo.id, { campos: Object.keys(parche), bloqueado_por_pagos: yaPago });
-    res.json({ ...data, financiero_editable: false });
-  } catch (e) {
-    if (e.djSchema) return res.status(502).json({ message: 'El esquema de djangue no esta en la base', code: 'DJANGUE_SCHEMA' });
-    res.status(500).json({ message: e.message });
-  }
-});
-
-// POST /api/djangue/:id/members y /add-member — la app usa las dos para lo mismo.
-// Ya no se da de alta directa: se crea una invitacion que el usuario debe aceptar
-// con los términos del ciclo. El roster se bloquea en cuanto hay un pago.
-const djAgregarMiembro = async (req, res) => {
-  try {
-    const d = await djCargar(req.user.id, req.params.id);
-    if (!d) return res.status(404).json({ message: 'Djangue no encontrado', code: 'GROUP_NOT_FOUND' });
-    if (d.miRol !== 'owner' && d.miRol !== 'secretary') return res.status(403).json({ message: 'Solo el administrador puede agregar integrantes', code: 'FORBIDDEN' });
-
-    const persona = await djBuscarUsuarioPorTelefono((req.body || {}).phone);
-    if (!persona) return res.status(404).json({ message: 'No hay ningun usuario con ese telefono', code: 'USER_NOT_FOUND' });
-
-    const { data: r, error } = await supabase.rpc('dj_invite_member', {
-      p_group_id: d.grupo.id, p_actor_id: req.user.id, p_user_id: persona.id,
-    });
-    if (error) return djRpcFail(res, error);
-    const invitacion = r?.invitation || null;
-
-    await logAudit(req.user.id, 'djangue_invite_member', 'djangue', d.grupo.id, { user_id: persona.id, invitation_id: invitacion?.id });
-    await djPush(persona.id, {
-      title: 'Invitación a Djangue',
-      body: `Te invitaron a ${d.grupo.name}. Abre la invitación y acepta los términos para entrar.`,
-      groupId: d.grupo.id, subtype: 'invitation', invitationId: invitacion?.id,
-    });
-    res.status(201).json({ invitation: invitacion, user: persona, pending: true });
-  } catch (e) {
-    if (e.djSchema) return res.status(502).json({ message: 'El esquema de djangue no esta en la base', code: 'DJANGUE_SCHEMA' });
-    res.status(500).json({ message: e.message });
-  }
-};
-app.post('/api/djangue/:id/members', auth, djAgregarMiembro);
-app.post('/api/djangue/:id/add-member', auth, djAgregarMiembro);
-
-// DELETE /api/djangue/:id/remove-member — el id es el del renglon de miembro.
-app.delete('/api/djangue/:id/remove-member', auth, async (req, res) => {
-  try {
-    const d = await djCargar(req.user.id, req.params.id);
-    if (!d) return res.status(404).json({ message: 'Djangue no encontrado', code: 'GROUP_NOT_FOUND' });
-    if (d.miRol !== 'owner' && d.miRol !== 'secretary') return res.status(403).json({ message: 'Solo el administrador puede quitar integrantes', code: 'FORBIDDEN' });
-
-    const memberId = (req.body || {}).member_id;
-    const fila = d.miembros.find(m => m.id === memberId);
-    if (!fila) return res.status(404).json({ message: 'Ese integrante no esta en el djangue', code: 'MEMBER_NOT_FOUND' });
-    if (fila.user_id === d.grupo.owner_id) return res.status(400).json({ message: 'El dueno no se puede quitar', code: 'OWNER_PROTECTED' });
-    if (Number(fila.turn_order) === d.turnoActual) return res.status(400).json({ message: 'No se puede quitar al integrante que recibe este turno', code: 'BENEFICIARY_PROTECTED' });
-
-    // Expulsion con liquidacion: se cobra lo que debe antes de quitarlo.
-    const { data: r, error } = await supabase.rpc('dj_settle_and_exit', {
-      p_group_id: d.grupo.id, p_user_id: fila.user_id, p_actor_id: req.user.id, p_remove_chat: true,
-    });
-    if (error) return djRpcFail(res, error);
-    await logAudit(req.user.id, 'djangue_remove_member', 'djangue', d.grupo.id, { member_id: fila.id, user_id: fila.user_id, settlement: r?.settlement_amount });
-    res.json({ ok: true, member_id: fila.id, settlement_amount: r?.settlement_amount ?? 0 });
-  } catch (e) {
-    if (e.djSchema) return res.status(502).json({ message: 'El esquema de djangue no esta en la base', code: 'DJANGUE_SCHEMA' });
-    res.status(500).json({ message: e.message });
-  }
-});
-
-// POST /api/djangue/:id/ensure-chat — vincula el chat que el cliente acaba de crear.
-app.post('/api/djangue/:id/ensure-chat', auth, async (req, res) => {
-  try {
-    const d = await djCargar(req.user.id, req.params.id);
-    if (!d) return res.status(404).json({ message: 'Djangue no encontrado', code: 'GROUP_NOT_FOUND' });
-    if (d.miRol !== 'owner' && d.miRol !== 'secretary') return res.status(403).json({ message: 'Solo el administrador vincula el chat', code: 'FORBIDDEN' });
-    if (d.grupo.chat_group_id) return res.json({ chat_group_id: d.grupo.chat_group_id });
-
-    let chatId = (req.body || {}).chat_group_id || null;
-    if (chatId) {
-      const { data: chat } = await supabase.from('chats').select('id, created_by, type').eq('id', chatId).maybeSingle();
-      if (!chat || chat.created_by !== req.user.id || chat.type !== 'group') chatId = null;
-    }
-    if (!chatId) {
-      const { data: chats } = await supabase.from('chats').select('id, name, created_at')
-        .eq('created_by', req.user.id).eq('type', 'group')
-        .order('created_at', { ascending: false }).limit(20);
-      const buscado = `💰 ${d.grupo.name}`;
-      const encontrado = (chats || []).find(c => c.name === buscado);
-      chatId = encontrado ? encontrado.id : null;
-    }
-    if (!chatId) return res.status(400).json({ message: 'No se encontro el chat del djangue', code: 'CHAT_NOT_FOUND' });
-
-    const { error } = await supabase.from('djangue_groups').update({ chat_group_id: chatId, updated_at: new Date().toISOString() }).eq('id', d.grupo.id);
-    if (error) { if (djFalloEsquema(res, error)) return; return res.status(502).json({ message: error.message, code: 'CHAT_LINK_FAILED' }); }
-    res.json({ ok: true, chat_group_id: chatId });
-  } catch (e) {
-    if (e.djSchema) return res.status(502).json({ message: 'El esquema de djangue no esta en la base', code: 'DJANGUE_SCHEMA' });
-    res.status(500).json({ message: e.message });
-  }
-});
-
-// GET /api/djangue/:id/member-view — lo que ve un integrante raso.
-app.get('/api/djangue/:id/member-view', auth, async (req, res) => {
-  try {
-    const d = await djCargar(req.user.id, req.params.id);
-    if (!d) return res.status(404).json({ message: 'Djangue no encontrado', code: 'GROUP_NOT_FOUND' });
-    if (!d.miFila || d.miFila.status === 'removed') return res.status(403).json({ message: 'No participas en este djangue', code: 'FORBIDDEN' });
-
-    const g = d.grupo;
-    const uid = req.user.id;
-    const cuota = djNum(g.quota_amount);
-    const activos = d.activos.length;
-    const totalTurnos = Number(g.total_turns) || activos;
-    const miTurno = Number(d.miFila.turn_order);
-    const esBeneficiario = !!d.beneficiario && d.beneficiario.user_id === uid;
-    const miContribucion = d.delTurno.find(c => c.user_id === uid) || null;
-    const pagada = !!miContribucion && miContribucion.status === 'paid';
-    const justificada = !!miContribucion && miContribucion.status === 'justified';
-    const vueltas = ((miTurno - d.turnoActual) % Math.max(totalTurnos, 1) + Math.max(totalTurnos, 1)) % Math.max(totalTurnos, 1);
-    const misContribuciones = d.contribuciones.filter(c => c.user_id === uid && c.status === 'paid');
-    const misPagos = d.pagos.filter(p => p.beneficiary_id === uid && p.status === 'completed');
-    const moras = d.moras.filter(p => p.user_id === uid && p.status !== 'paid');
-    const fechaBase = g.next_payout_at ? new Date(g.next_payout_at) : new Date();
-    const fechaMia = new Date(fechaBase.getTime() + vueltas * (djFrecuencia(g.frequency) || DJ_FRECUENCIAS.monthly).dias * 86400000);
-
-    // Estado de ciclo, consentimiento y deuda de salida reales (no se perdona
-    // una cuota justificada: solo lo pagado reduce la deuda).
-    let exitQuote = null;
-    let cycleId = g.current_cycle_id || null;
-    let cycleStatus = null;
-    let consentAccepted = false;
-    try {
-      const { data: q } = await supabase.rpc('dj_exit_quote', { p_group_id: g.id, p_user_id: uid });
-      exitQuote = q || null;
-    } catch { /* esquema ausente: se omiten los campos de ciclo */ }
-    if (cycleId) {
-      const { data: cy } = await supabase.from('djangue_cycles').select('status').eq('id', cycleId).maybeSingle();
-      cycleStatus = cy?.status || null;
-      const { data: cs } = await supabase.from('djangue_consents').select('id')
-        .eq('group_id', g.id).eq('cycle_id', cycleId).eq('user_id', uid).maybeSingle();
-      consentAccepted = !!cs;
-    }
-
-    res.json({
-      group_id: g.id,
-      group_name: g.name,
-      group_logo: g.logo_url,
-      frequency: g.frequency,
-      currency: g.currency,
-      quota_amount: cuota,
-      chat_group_id: g.chat_group_id,
-      status: g.status,
-      cycle_id: cycleId,
-      cycle_status: cycleStatus,
-      consent_accepted: consentAccepted,
-      exit_quote: exitQuote,
-      current_turn: d.turnoActual,
-      total_turns: totalTurnos,
-      my_turn_order: miTurno,
-      is_my_turn: esBeneficiario,
-      turns_until_mine: esBeneficiario ? 0 : vueltas,
-      my_turn_date_estimate: esBeneficiario ? null : fechaMia.toISOString(),
-      expected_payout: roundAmount(cuota * Math.max(0, activos - 1)),
-      paid_current_turn: esBeneficiario ? true : pagada,
-      amount_paid_current_turn: pagada ? djNum(miContribucion.amount) : 0,
-      amount_owed: esBeneficiario || pagada ? 0 : cuota,
-      has_justified: justificada,
-      total_paid: roundAmount(misContribuciones.reduce((s, c) => s + djNum(c.amount), 0)),
-      total_received: roundAmount(misPagos.reduce((s, p) => s + djNum(p.amount), 0)),
-      turns_received: misPagos.length,
-      payment_streak: misContribuciones.length,
-      on_time_percentage: misContribuciones.length + moras.length
-        ? Math.round((misContribuciones.length / (misContribuciones.length + moras.length)) * 100) : 100,
-      pending_penalties: roundAmount(moras.reduce((s, p) => s + djNum(p.penalty_amount), 0)),
-      total_penalties_paid: roundAmount(moras.filter(p => p.status === 'paid').reduce((s, p) => s + djNum(p.penalty_amount), 0)),
-      my_contributions: d.contribuciones.filter(c => c.user_id === uid).map(c => ({
-        id: c.id, turn_number: c.turn_number, amount: djNum(c.amount), status: c.status, paid_at: c.paid_at,
-      })).sort((a, b) => new Date(b.paid_at || 0) - new Date(a.paid_at || 0)),
-      my_payouts: misPagos.map(p => ({
-        id: p.id, turn_number: p.turn_number, amount: djNum(p.amount), received_at: p.paid_at,
-      })),
-    });
-  } catch (e) {
-    if (e.djSchema) return res.status(502).json({ message: 'El esquema de djangue no esta en la base', code: 'DJANGUE_SCHEMA' });
-    res.status(500).json({ message: e.message });
-  }
-});
-
-// GET /api/djangue/:id/secretary-view — cobros del turno, con `user` en singular.
-app.get('/api/djangue/:id/secretary-view', auth, async (req, res) => {
-  try {
-    const d = await djCargar(req.user.id, req.params.id);
-    if (!d) return res.status(404).json({ message: 'Djangue no encontrado', code: 'GROUP_NOT_FOUND' });
-    if (d.miRol !== 'owner' && d.miRol !== 'secretary') return res.status(403).json({ message: 'Solo el administrador ve el panel', code: 'FORBIDDEN' });
-
-    const g = d.grupo;
-    const miembros = d.activos.map(m => {
-      const contrib = d.delTurno.find(c => c.user_id === m.user_id) || null;
-      const usuario = d.usuarios[m.user_id] || {};
-      return {
-        id: m.id,
-        user_id: m.user_id,
-        turn_order: m.turn_order,
-        status: m.status,
-        user: { id: m.user_id, full_name: usuario.full_name || null, phone: usuario.phone || null, avatar_url: usuario.avatar_url || null },
-        paid_current_turn: !!contrib && contrib.status === 'paid',
-        has_justified: !!contrib && contrib.status === 'justified',
-        justification_note: contrib ? contrib.justification_note || null : null,
-        is_current_beneficiary: !!d.beneficiario && d.beneficiario.user_id === m.user_id,
-      };
-    });
-    const pagados = miembros.filter(m => m.paid_current_turn).length;
-    res.json({
-      id: g.id,
-      name: g.name,
-      current_turn: d.turnoActual,
-      total_turns: Number(g.total_turns) || miembros.length,
-      quota_amount: djNum(g.quota_amount),
-      currency: g.currency,
-      penalty_percent: djNum(g.penalty_percent),
-      notification_days_before: Number(g.notification_days_before) || 0,
-      notification_final_days: Number(g.notification_final_days) || 0,
-      period_end_date: g.period_end_date,
-      chat_group_id: g.chat_group_id,
-      status: g.status,
-      members: miembros,
-      paid_count: pagados,
-      pending_count: miembros.filter(m => !m.paid_current_turn && !m.is_current_beneficiary && !m.has_justified).length,
-    });
-  } catch (e) {
-    if (e.djSchema) return res.status(502).json({ message: 'El esquema de djangue no esta en la base', code: 'DJANGUE_SCHEMA' });
-    res.status(500).json({ message: e.message });
-  }
-});
-
-// GET /api/djangue/:id/admin-stats — agregados de la tanda.
-app.get('/api/djangue/:id/admin-stats', auth, async (req, res) => {
-  try {
-    const d = await djCargar(req.user.id, req.params.id);
-    if (!d) return res.status(404).json({ message: 'Djangue no encontrado', code: 'GROUP_NOT_FOUND' });
-    if (d.miRol !== 'owner' && d.miRol !== 'secretary') return res.status(403).json({ message: 'Solo el administrador ve las estadisticas', code: 'FORBIDDEN' });
-
-    const g = d.grupo;
-    const cuota = djNum(g.quota_amount);
-    const totalTurnos = Number(g.total_turns) || d.activos.length || 1;
-    const pagadas = d.contribuciones.filter(c => c.status === 'paid');
-    const entregas = d.pagos.filter(p => p.status === 'completed');
-    const moras = d.moras;
-    const cumplidas = new Set(entregas.map(p => Number(p.turn_number))).size;
-
-    const porUsuario = {};
-    for (const c of pagadas) {
-      porUsuario[c.user_id] = porUsuario[c.user_id] || { total: 0, pagos: 0 };
-      porUsuario[c.user_id].total += djNum(c.amount);
-      porUsuario[c.user_id].pagos += 1;
-    }
-    const morasPorUsuario = {};
-    for (const p of moras.filter(x => x.status !== 'paid')) {
-      morasPorUsuario[p.user_id] = (morasPorUsuario[p.user_id] || 0) + djNum(p.penalty_amount);
-    }
-
-    const periodoDias = (djFrecuencia(g.frequency) || DJ_FRECUENCIAS.monthly).dias;
-    const basePago = g.next_payout_at ? new Date(g.next_payout_at).getTime() : Date.now();
-    const proximos = d.activos
-      .filter(m => Number(m.turn_order) >= d.turnoActual)
-      .sort((a, b) => Number(a.turn_order) - Number(b.turn_order))
-      .slice(0, 5)
-      .map((m) => ({
-        turn_number: Number(m.turn_order),
-        beneficiary_name: (d.usuarios[m.user_id] || {}).full_name || null,
-        beneficiary_avatar: (d.usuarios[m.user_id] || {}).avatar_url || null,
-        estimated_date: new Date(basePago + (Number(m.turn_order) - d.turnoActual) * periodoDias * 86400000).toISOString(),
-        expected_amount: roundAmount(cuota * Math.max(0, d.activos.length - 1)),
-      }));
-
-    const onTime = pagadas.length;
-    const late = moras.length;
-    res.json({
-      group_id: g.id,
-      group_name: g.name,
-      group_logo: g.logo_url,
-      currency: g.currency,
-      total_collected: roundAmount(pagadas.reduce((s, c) => s + djNum(c.amount), 0)),
-      total_delivered: roundAmount(entregas.reduce((s, p) => s + djNum(p.amount), 0)),
-      total_penalties: roundAmount(moras.reduce((s, p) => s + djNum(p.penalty_amount), 0)),
-      active_members: d.activos.length,
-      completed_turns: cumplidas,
-      total_turns: totalTurnos,
-      current_turn: d.turnoActual,
-      overall_compliance_rate: onTime + late ? Math.round((onTime / (onTime + late)) * 100) : 100,
-      on_time_payments: onTime,
-      late_payments: late,
-      upcoming_turns: proximos,
-      recent_payouts: entregas.slice(-5).reverse().map(p => ({
-        turn_number: p.turn_number,
-        beneficiary_name: (d.usuarios[p.beneficiary_id] || {}).full_name || null,
-        amount: djNum(p.amount),
-        delivered_at: p.paid_at,
-      })),
-      top_contributors: Object.entries(porUsuario)
-        .sort((a, b) => b[1].total - a[1].total).slice(0, 5)
-        .map(([userId, v]) => ({
-          user_name: (d.usuarios[userId] || {}).full_name || null,
-          total_contributed: roundAmount(v.total),
-          on_time_rate: v.pagos ? 100 : 0,
-        })),
-      members_with_penalties: Object.entries(morasPorUsuario).map(([userId, total]) => ({
-        user_name: (d.usuarios[userId] || {}).full_name || null,
-        pending_amount: roundAmount(total),
-      })),
-    });
-  } catch (e) {
-    if (e.djSchema) return res.status(502).json({ message: 'El esquema de djangue no esta en la base', code: 'DJANGUE_SCHEMA' });
-    res.status(500).json({ message: e.message });
-  }
-});
-
-// POST /api/djangue/:id/pay — el integrante paga su cuota del turno actual.
-app.post('/api/djangue/:id/pay', auth, walletLimiter, async (req, res) => {
-  try {
-    const uid = req.user.id;
-    const d = await djCargar(uid, req.params.id);
-    if (!d) return res.status(404).json({ message: 'Djangue no encontrado', code: 'GROUP_NOT_FOUND' });
-    if (!d.miFila || d.miFila.status === 'removed') return res.status(403).json({ message: 'No participas en este djangue', code: 'FORBIDDEN' });
-    if (d.grupo.status !== 'active') return res.status(400).json({ message: 'El djangue no esta activo', code: 'GROUP_NOT_ACTIVE' });
-    if (d.beneficiario && d.beneficiario.user_id === uid) {
-      return res.status(400).json({ message: 'Este turno te toca recibir, no pagar', code: 'BENEFICIARY_DOES_NOT_PAY' });
-    }
-
-    const previa = d.delTurno.find(c => c.user_id === uid) || null;
-    if (previa && previa.status === 'paid') {
-      return res.json({ ok: true, already: true, amount: djNum(previa.amount), new_balance: await readWalletBalance(uid), all_paid: false, message: 'Tu cuota de este turno ya estaba pagada' });
-    }
-
-    const pinCheck = await checkPinForOperation(uid, req.body?.pin);
-    if (!pinCheck.ok) return pinErrorResponse(res, pinCheck.code);
-
-    // Pago atomico: consentimiento + asiento + contribucion + pozo en una sola
-    // transaccion. accept_terms registra el consentimiento si aun no existe.
-    const { data: r, error } = await supabase.rpc('dj_pay_quota', {
-      p_group_id: d.grupo.id, p_user_id: uid, p_accept_terms: req.body?.accept_terms === true,
-    });
-    if (error) return djRpcFail(res, error);
-
-    const importe = djNum(r?.amount);
-    const allPaid = !!r?.all_paid;
-    await logAudit(uid, 'djangue_pay', 'djangue', d.grupo.id, { turn: d.turnoActual, amount: importe, journal_id: r?.journal_id });
-
-    res.json({
-      ok: true,
-      already: !!r?.already,
-      amount: importe,
-      new_balance: await readWalletBalance(uid),
-      all_paid: allPaid,
-      journal_id: r?.journal_id || null,
-      message: allPaid
-        ? `Todos pagaron el turno ${d.turnoActual}. El secretario ya puede entregar el pozo.`
-        : `Cuota del turno ${d.turnoActual} pagada`,
-    });
-  } catch (e) {
-    if (e.djSchema) return res.status(502).json({ message: 'El esquema de djangue no esta en la base', code: 'DJANGUE_SCHEMA' });
-    res.status(500).json({ message: e.message });
-  }
-});
-
-// POST /api/djangue/:id/justify — el integrante avisa de que no puede pagar.
-const djJustificar = async (req, res, aFavorDeOtro) => {
-  try {
-    const d = await djCargar(req.user.id, req.params.id);
-    if (!d) return res.status(404).json({ message: 'Djangue no encontrado', code: 'GROUP_NOT_FOUND' });
-    const body = req.body || {};
-    let objetivo = d.miFila;
-    if (aFavorDeOtro) {
-      if (d.miRol !== 'owner' && d.miRol !== 'secretary') return res.status(403).json({ message: 'Solo el administrador justifica a otro', code: 'FORBIDDEN' });
-      objetivo = d.miembros.find(m => m.id === body.member_id) || null;
-      if (!objetivo) return res.status(404).json({ message: 'Ese integrante no esta en el djangue', code: 'MEMBER_NOT_FOUND' });
-    } else if (!objetivo || objetivo.status === 'removed') {
-      return res.status(403).json({ message: 'No participas en este djangue', code: 'FORBIDDEN' });
-    }
-    const nota = String(body.note || '').trim();
-    if (!nota) return res.status(400).json({ message: 'Escribe el motivo', code: 'VALIDATION_ERROR' });
-
-    const previa = d.delTurno.find(c => c.user_id === objetivo.user_id) || null;
-    if (previa && previa.status === 'paid') return res.status(400).json({ message: 'Esa cuota ya esta pagada', code: 'ALREADY_PAID' });
-
-    if (previa) {
-      await supabase.from('djangue_contributions').update({ status: 'justified', justification_note: nota }).eq('id', previa.id);
-    } else {
-      await supabase.from('djangue_contributions').insert({
-        group_id: d.grupo.id,
-        member_id: objetivo.id,
-        user_id: objetivo.user_id,
-        turn_number: d.turnoActual,
-        amount: roundAmount(djNum(d.grupo.quota_amount)),
-        status: 'justified',
-        justification_note: nota,
-      });
-    }
-    await logAudit(req.user.id, 'djangue_justify', 'djangue', d.grupo.id, { user_id: objetivo.user_id, turn: d.turnoActual, note: nota });
-    res.json({ ok: true, status: 'justified', justification_note: nota });
-  } catch (e) {
-    if (e.djSchema) return res.status(502).json({ message: 'El esquema de djangue no esta en la base', code: 'DJANGUE_SCHEMA' });
-    res.status(500).json({ message: e.message });
-  }
-};
-app.post('/api/djangue/:id/justify', auth, (req, res) => djJustificar(req, res, false));
-app.post('/api/djangue/:id/justify-absence', auth, (req, res) => djJustificar(req, res, true));
-
-// POST /api/djangue/:id/send-reminder — deja el recordatorio en la bandeja.
-// El CHECK de djangue_notifications no admite 'secretary_manual': se usa un tipo valido.
-app.post('/api/djangue/:id/send-reminder', auth, async (req, res) => {
-  try {
-    const d = await djCargar(req.user.id, req.params.id);
-    if (!d) return res.status(404).json({ message: 'Djangue no encontrado', code: 'GROUP_NOT_FOUND' });
-    if (d.miRol !== 'owner' && d.miRol !== 'secretary') return res.status(403).json({ message: 'Solo el administrador envia recordatorios', code: 'FORBIDDEN' });
-
-    const body = req.body || {};
-    let destinatarios;
-    if (body.member_id) {
-      const fila = d.miembros.find(m => m.id === body.member_id);
-      if (!fila) return res.status(404).json({ message: 'Ese integrante no esta en el djangue', code: 'MEMBER_NOT_FOUND' });
-      destinatarios = [fila];
-    } else {
-      destinatarios = d.activos.filter(m => {
-        const c = d.delTurno.find(x => x.user_id === m.user_id);
-        const esBeneficiario = !!d.beneficiario && d.beneficiario.user_id === m.user_id;
-        return !esBeneficiario && (!c || (c.status !== 'paid' && c.status !== 'justified'));
-      });
-    }
-    if (!destinatarios.length) return res.json({ ok: true, sent: 0, message: 'No hay cuotas pendientes' });
-
-    const filas = destinatarios.map(m => ({
-      group_id: d.grupo.id,
-      user_id: m.user_id,
-      type: 'reminder_daily',
-      title: `Cuota pendiente - ${d.grupo.name}`,
-      message: `Te falta la cuota del turno ${d.turnoActual} (${roundAmount(djNum(d.grupo.quota_amount))} ${d.grupo.currency}).`,
-    }));
-    const { error } = await supabase.from('djangue_notifications').insert(filas);
-    if (error) { if (djFalloEsquema(res, error)) return; return res.status(502).json({ message: error.message, code: 'REMINDER_FAILED' }); }
-    for (const f of filas) {
-      await djPush(f.user_id, { title: f.title, body: f.message, groupId: d.grupo.id, subtype: 'reminder' });
-    }
-    await logAudit(req.user.id, 'djangue_reminder', 'djangue', d.grupo.id, { enviados: filas.length, turn: d.turnoActual });
-    res.json({ ok: true, sent: filas.length });
-  } catch (e) {
-    if (e.djSchema) return res.status(502).json({ message: 'El esquema de djangue no esta en la base', code: 'DJANGUE_SCHEMA' });
-    res.status(500).json({ message: e.message });
-  }
-});
-
-// POST /api/djangue/:id/manual-payout — entrega el pozo del turno al beneficiario.
-app.post('/api/djangue/:id/manual-payout', auth, walletLimiter, async (req, res) => {
-  try {
-    const d = await djCargar(req.user.id, req.params.id);
-    if (!d) return res.status(404).json({ message: 'Djangue no encontrado', code: 'GROUP_NOT_FOUND' });
-    if (d.miRol !== 'owner' && d.miRol !== 'secretary') return res.status(403).json({ message: 'Solo el administrador entrega el pozo', code: 'FORBIDDEN' });
-    const pinCheck = await checkPinForOperation(req.user.id, req.body?.pin);
-    if (!pinCheck.ok) return pinErrorResponse(res, pinCheck.code);
-
-    // Entrega atomica: exige el pozo base completo y reparte el fondo de
-    // liquidaciones entre los turnos que quedan. No admite pozo parcial.
-    const { data: r, error } = await supabase.rpc('dj_payout_turn', {
-      p_group_id: d.grupo.id, p_actor_id: req.user.id,
-    });
-    if (error) return djRpcFail(res, error);
-
-    await logAudit(req.user.id, 'djangue_payout', 'djangue', d.grupo.id, { turn: d.turnoActual, amount: djNum(r?.amount), beneficiary: r?.payout?.beneficiary_id, journal_id: r?.journal_id });
-    res.json({
-      ok: true,
-      already: !!r?.already,
-      payout: r?.payout || null,
-      amount: djNum(r?.amount),
-      journal_id: r?.journal_id || null,
-      settlement_share: djNum(r?.settlement_share),
-    });
-  } catch (e) {
-    if (e.djSchema) return res.status(502).json({ message: 'El esquema de djangue no esta en la base', code: 'DJANGUE_SCHEMA' });
-    res.status(500).json({ message: e.message });
-  }
-});
-
-// POST /api/djangue/:id/advance-turn — cierra el turno y pasa al siguiente.
-app.post('/api/djangue/:id/advance-turn', auth, async (req, res) => {
-  try {
-    const d = await djCargar(req.user.id, req.params.id);
-    if (!d) return res.status(404).json({ message: 'Djangue no encontrado', code: 'GROUP_NOT_FOUND' });
-    if (d.miRol !== 'owner' && d.miRol !== 'secretary') return res.status(403).json({ message: 'Solo el administrador avanza el turno', code: 'FORBIDDEN' });
-
-    // Avance atomico: exige pozo entregado; al llegar al ultimo turno marca el
-    // ciclo completado y deja una notificacion cycle_completed por integrante.
-    const { data: r, error } = await supabase.rpc('dj_advance_turn', {
-      p_group_id: d.grupo.id, p_actor_id: req.user.id,
-    });
-    if (error) return djRpcFail(res, error);
-
-    await logAudit(req.user.id, 'djangue_advance', 'djangue', d.grupo.id, { desde: d.turnoActual, hacia: r?.new_turn, completado: !!r?.completed });
-
-    if (r?.completed && !r?.already) {
-      for (const m of d.activos) {
-        await djPush(m.user_id, {
-          title: 'Ciclo completado',
-          body: `El djangue ${d.grupo.name} completó su ciclo. Elige continuar o salir.`,
-          groupId: d.grupo.id, cycleId: r.cycle_id, subtype: 'cycle_completed',
-        });
-      }
-    }
-
-    res.json({
-      ok: true,
-      new_turn: r?.new_turn,
-      completed: !!r?.completed,
-      cycle_id: r?.cycle_id || null,
-      message: r?.completed ? 'El djangue termino todos sus turnos' : `Ahora turno #${r?.new_turn}`,
-    });
-  } catch (e) {
-    if (e.djSchema) return res.status(502).json({ message: 'El esquema de djangue no esta en la base', code: 'DJANGUE_SCHEMA' });
-    res.status(500).json({ message: e.message });
-  }
-});
-
-// ════════════════════════════════════════════════════════════════════
-// DJANGUE: ciclo, consentimiento, salida liquidada e invitaciones
-// ════════════════════════════════════════════════════════════════════
-
-// GET /api/djangue/:id/exit-quote — deuda real de salida (cuotas + futuro + moras).
-app.get('/api/djangue/:id/exit-quote', auth, async (req, res) => {
-  try {
-    const { data, error } = await supabase.rpc('dj_exit_quote', { p_group_id: req.params.id, p_user_id: req.user.id });
-    if (error) return djRpcFail(res, error);
-    res.json(data);
-  } catch (e) { res.status(500).json({ message: e.message }); }
-});
-
-// POST /api/djangue/:id/accept-terms — consentimiento explicito del ciclo actual.
-app.post('/api/djangue/:id/accept-terms', auth, async (req, res) => {
-  try {
-    if (req.body?.accept_terms !== true) return res.status(409).json({ code: 'CONSENT_REQUIRED', message: 'Confirma que aceptas los términos' });
-    const { data, error } = await supabase.rpc('dj_consent_accept', {
-      p_group_id: req.params.id, p_user_id: req.user.id, p_cycle_id: req.body?.cycle_id || null,
-    });
-    if (error) return djRpcFail(res, error);
-    await logAudit(req.user.id, 'djangue_accept_terms', 'djangue', req.params.id, { cycle_id: data?.cycle_id });
-    res.json({ ok: true, consent: data });
-  } catch (e) { res.status(500).json({ message: e.message }); }
-});
-
-// POST /api/djangue/:id/exit — salir liquidando lo que se debe antes de irse.
-app.post('/api/djangue/:id/exit', auth, walletLimiter, async (req, res) => {
-  try {
-    const pinCheck = await checkPinForOperation(req.user.id, req.body?.pin);
-    if (!pinCheck.ok) return pinErrorResponse(res, pinCheck.code);
-    if (!pinCheck.configured) return res.status(403).json({ code: 'PIN_SETUP_REQUIRED', message: 'Configura tu PIN antes de confirmar la salida' });
-    const { data, error } = await supabase.rpc('dj_confirm_exit', {
-      p_group_id: req.params.id, p_user_id: req.user.id, p_quote: req.body?.quote || null, p_completed: false,
-    });
-    if (error) return djRpcFail(res, error);
-    await logAudit(req.user.id, 'djangue_exit', 'djangue', req.params.id, { settlement: data?.settlement_amount, journal_id: data?.journal_id });
-    res.json({ ok: true, settlement_amount: data?.settlement_amount ?? 0, journal_id: data?.journal_id || null, breakdown: data?.breakdown || null });
-  } catch (e) { res.status(500).json({ message: e.message }); }
-});
-
-// POST /api/djangue/:id/delete — borrado definitivo del creador (archiva, conserva el libro).
-app.post('/api/djangue/:id/delete', auth, async (req, res) => {
-  try {
-    const { data, error } = await supabase.rpc('dj_delete_group', { p_group_id: req.params.id, p_user_id: req.user.id });
-    if (error) return djRpcFail(res, error);
-    await logAudit(req.user.id, 'djangue_delete', 'djangue', req.params.id, { archived: data?.archived });
-    res.json({ ok: true, archived: !!data?.archived, chat_deleted: !!data?.chat_deleted });
-  } catch (e) { res.status(500).json({ message: e.message }); }
-});
-
-// POST /api/djangue/:id/cycle-decision — al completar el ciclo: continuar o salir.
-app.post('/api/djangue/:id/cycle-decision', auth, walletLimiter, async (req, res) => {
-  try {
-    const decision = String(req.body?.decision || '').trim();
-    if (decision !== 'continue' && decision !== 'leave') {
-      return res.status(400).json({ message: 'Decisión no válida', code: 'VALIDATION_ERROR' });
-    }
-    if (decision === 'leave') {
-      const pinCheck = await checkPinForOperation(req.user.id, req.body?.pin);
-      if (!pinCheck.ok) return pinErrorResponse(res, pinCheck.code);
-      if (!pinCheck.configured) return res.status(403).json({ code: 'PIN_SETUP_REQUIRED', message: 'Configura tu PIN antes de confirmar la salida' });
-    }
-    const { data, error } = decision === 'leave'
-      ? await supabase.rpc('dj_confirm_exit', {
-        p_group_id: req.params.id, p_user_id: req.user.id, p_quote: req.body?.quote || null, p_completed: true,
-      })
-      : await supabase.rpc('dj_cycle_decision', {
-        p_group_id: req.params.id, p_user_id: req.user.id, p_decision: decision, p_accept_terms: req.body?.accept_terms === true,
-      });
-    if (error) return djRpcFail(res, error);
-    await logAudit(req.user.id, 'djangue_cycle_decision', 'djangue', req.params.id, { decision });
-    res.json({ ok: true, decision: data?.decision });
-  } catch (e) { res.status(500).json({ message: e.message }); }
-});
-
-// POST /api/djangue/:id/start-next-cycle — el creador reabre con todos de acuerdo.
-app.post('/api/djangue/:id/start-next-cycle', auth, async (req, res) => {
-  try {
-    const { data, error } = await supabase.rpc('dj_start_next_cycle', { p_group_id: req.params.id, p_actor_id: req.user.id });
-    if (error) return djRpcFail(res, error);
-    await logAudit(req.user.id, 'djangue_start_next_cycle', 'djangue', req.params.id, { cycle_id: data?.cycle_id });
-    const d = await djCargar(req.user.id, req.params.id);
-    if (d) {
-      for (const m of d.activos) {
-        await djPush(m.user_id, {
-          title: 'Nuevo ciclo',
-          body: `El djangue ${d.grupo.name} inició un nuevo ciclo.`,
-          groupId: req.params.id, cycleId: data?.cycle_id, subtype: 'cycle_started',
-        });
-      }
-    }
-    res.json({ ok: true, cycle_id: data?.cycle_id, cycle_number: data?.cycle_number, total_turns: data?.total_turns });
-  } catch (e) { res.status(500).json({ message: e.message }); }
-});
-
-// GET /api/djangue/:id/cycle-status — estado del ciclo y decisiones de cada integrante.
-app.get('/api/djangue/:id/cycle-status', auth, async (req, res) => {
-  try {
-    const d = await djCargar(req.user.id, req.params.id);
-    if (!d) return res.status(404).json({ message: 'Djangue no encontrado', code: 'GROUP_NOT_FOUND' });
-    if (d.miRol === 'visitante') return res.status(403).json({ message: 'No participas en este djangue', code: 'FORBIDDEN' });
-
-    const cycleId = d.grupo.current_cycle_id || null;
-    let cycle = null, decisions = [], consent = null;
-    if (cycleId) {
-      const { data: cy } = await supabase.from('djangue_cycles').select('*').eq('id', cycleId).maybeSingle();
-      cycle = cy || null;
-      const { data: dec } = await supabase.from('djangue_cycle_decisions').select('user_id, decision, decided_at').eq('cycle_id', cycleId);
-      decisions = dec || [];
-      const { data: cs } = await supabase.from('djangue_consents').select('id, accepted_at, terms_hash')
-        .eq('group_id', req.params.id).eq('cycle_id', cycleId).eq('user_id', req.user.id).maybeSingle();
-      consent = cs || null;
-    }
-    const activos = d.activos.length;
-    const myDecision = decisions.find(x => x.user_id === req.user.id) || null;
-    const pendientes = d.activos.filter(m => !decisions.some(x => x.user_id === m.user_id && x.decision === 'continue')).length;
-    res.json({
-      group_id: req.params.id,
-      group_status: d.grupo.status,
-      cycle,
-      my_decision: myDecision,
-      consent_accepted: !!consent,
-      decisions,
-      active_members: activos,
-      pending_decisions: pendientes,
-      can_start_next: (d.miRol === 'owner' || (d.miRol === 'secretary' && !d.activos.some(m => m.user_id === d.grupo.owner_id)))
-        && d.grupo.status === 'completed' && cycle?.status === 'completed' && activos >= 2 && pendientes === 0,
-    });
-  } catch (e) {
-    if (e.djSchema) return res.status(502).json({ message: 'El esquema de djangue no esta en la base', code: 'DJANGUE_SCHEMA' });
-    res.status(500).json({ message: e.message });
-  }
-});
-
-// GET /api/djangue/invitations/:id — la invitacion con los términos del djangue.
-app.get('/api/djangue/invitations/:id', auth, async (req, res) => {
-  try {
-    const { data: inv, error } = await supabase.from('djangue_invitations').select('*').eq('id', req.params.id).maybeSingle();
-    if (error) { if (djFalloEsquema(res, error)) return; return res.status(502).json({ message: error.message, code: 'DJANGUE_UNAVAILABLE' }); }
-    if (!inv) return res.status(404).json({ message: 'Invitación no encontrada', code: 'INVITATION_NOT_FOUND' });
-    if (inv.user_id !== req.user.id) return res.status(403).json({ message: 'La invitación no es para ti', code: 'FORBIDDEN' });
-    const { data: g } = await supabase.from('djangue_groups')
-      .select('id, name, quota_amount, currency, total_turns, max_members, penalty_percent, frequency, owner_id, logo_url, status')
-      .eq('id', inv.group_id).maybeSingle();
-    res.json({ invitation: inv, group: g || null });
-  } catch (e) { res.status(500).json({ message: e.message }); }
-});
-
-// POST /api/djangue/invitations/:id/accept — entrar aceptando los términos.
-app.post('/api/djangue/invitations/:id/accept', auth, async (req, res) => {
-  try {
-    if (req.body?.accept_terms !== true) return res.status(409).json({ code: 'CONSENT_REQUIRED', message: 'Acepta los términos antes de entrar' });
-    const { data, error } = await supabase.rpc('dj_accept_invitation', { p_invitation_id: req.params.id, p_user_id: req.user.id });
-    if (error) return djRpcFail(res, error);
-    await logAudit(req.user.id, 'djangue_accept_invitation', 'djangue', data?.group_id, { invitation_id: req.params.id });
-    res.json({ ok: true, group_id: data?.group_id, member: data?.member });
-  } catch (e) { res.status(500).json({ message: e.message }); }
-});
-
-// POST /api/djangue/invitations/:id/decline — rechazar la invitacion.
-app.post('/api/djangue/invitations/:id/decline', auth, async (req, res) => {
-  try {
-    const { data, error } = await supabase.rpc('dj_decline_invitation', { p_invitation_id: req.params.id, p_user_id: req.user.id });
-    if (error) return djRpcFail(res, error);
-    res.json({ ok: true });
-  } catch (e) { res.status(500).json({ message: e.message }); }
-});
-
-// POST /api/upload/djangue-logo — multipart con campo `file`, devuelve `{ url }`.
-app.post('/api/upload/djangue-logo', auth, async (req, res) => {
-  try {
-    const contentType = String(req.headers['content-type'] || '');
-    if (!contentType.includes('multipart/form-data')) {
-      return res.status(400).json({ message: 'Se espera multipart/form-data con el campo file', code: 'MULTIPART_REQUIRED' });
-    }
-    const busboy = require('busboy');
-    const subida = await new Promise((resolve, reject) => {
-      const bb = busboy({ headers: req.headers, limits: { fileSize: 8 * 1024 * 1024 } });
-      let buffer = null;
-      let mime = 'image/png';
-      let nombre = 'logo.png';
-      let visto = false;
-      bb.on('file', (_campo, stream, info) => {
-        visto = true;
-        mime = info.mimeType || mime;
-        nombre = info.filename || nombre;
-        const trozos = [];
-        stream.on('data', (t) => trozos.push(t));
-        stream.on('limit', () => reject(new Error('La imagen supera 8 MB')));
-        stream.on('end', () => { buffer = Buffer.concat(trozos); });
-      });
-      bb.on('filesLimit', () => reject(new Error('Solo se admite un archivo')));
-      bb.on('finish', () => {
-        if (!visto || !buffer || !buffer.length) return reject(new Error('No llego ningun archivo'));
-        resolve({ buffer, mime, nombre });
-      });
-      bb.on('error', reject);
-      req.pipe(bb);
-    });
-
-    const extension = (subida.nombre.match(/\.(png|jpe?g|webp|gif)$/i) || ['.png'])[0].toLowerCase();
-    const ruta = `djangue/${req.user.id}/logo_${Date.now()}${extension}`;
-    const { error: upErr } = await supabase.storage.from('chat-files').upload(ruta, subida.buffer, {
-      contentType: subida.mime, upsert: true,
-    });
-    if (upErr) return res.status(502).json({ message: upErr.message, code: 'UPLOAD_FAILED' });
-    const { data: urlData } = supabase.storage.from('chat-files').getPublicUrl(ruta);
-    res.json({ url: urlData.publicUrl, path: ruta });
-  } catch (e) {
-    res.status(400).json({ message: e.message, code: 'UPLOAD_FAILED' });
-  }
 });
 
 // ════════════════════════════════════════════════════════════════════
@@ -9846,7 +7553,7 @@ const liaAttachHandler = async (req, res) => {
       attachmentKind = 'image';
       const imageMime = mime.startsWith('image/') ? mime : (ext === 'png' ? 'image/png' : 'image/jpeg');
       userContent = [
-        { type: 'text', text: caption ? `${caption}\n\n${copy.imagePrompt}` : copy.imagePrompt },
+        { type: 'text', text: caption || copy.imagePrompt },
         { type: 'image_url', image_url: { url: `data:${imageMime};base64,${file.buffer.toString('base64')}` } },
       ];
       models = liaVisionModels(provider);
@@ -9896,7 +7603,6 @@ const liaAttachHandler = async (req, res) => {
     if (!reply) {
       return res.status(502).json({ message: copy.readError, code: 'ATTACH_LLM_FAILED' });
     }
-    reply = await liaEnsureLang(reply, lang);
 
     if (!isLocalUserId(req.user.id)) {
       try {
@@ -9938,29 +7644,13 @@ app.post('/api/lia/attach', auth, liaAttachHandler);
 // Añadir participante a grupo
 app.post('/api/chats/:chatId/participants', auth, async (req, res) => {
   try {
-    const { chatId } = req.params;
     const { user_id } = req.body;
-    if (!(await participacionEnChat(chatId, req.user.id))) {
-      return res.status(403).json({ message: 'No participas en este chat' });
-    }
-    // En un djangue nadie entra por alta directa: hace falta invitacion aceptada.
-    if (await djGrupoPorChat(chatId)) {
-      return res.status(409).json({ message: 'En un djangue los integrantes entran por invitación', code: 'DJANGUE_INVITE_REQUIRED' });
-    }
-    // Añadir miembros lo decide el permiso add_members: por defecto cualquiera,
-    // con 'admins' solo administradores o el creador.
-    if (!(await esAdminDeChat(chatId, req.user.id))) {
-      const { data: c } = await supabase
-        .from('chats').select('settings').eq('id', chatId).maybeSingle();
-      if (chatPermisos(c).add_members !== 'all') {
-        return res.status(403).json({ message: 'Solo un administrador puede añadir miembros' });
-      }
-    }
     // Reañadir al que ya está no debe duplicar la fila: sin onConflict, PostgREST
-    // intenta el alta por clave primaria (id), que aqui no llega.
+    // intenta el alta por clave primaria (id), que aqui no llega, y un reintentos
+    // meteria dos participantes distintos para la misma pareja.
     const { error } = await supabase
       .from('chat_participants')
-      .upsert({ chat_id: chatId, user_id }, { onConflict: 'chat_id,user_id' });
+      .upsert({ chat_id: req.params.chatId, user_id }, { onConflict: 'chat_id,user_id' });
     if (error) throw error;
     res.json({ message: 'Participante añadido' });
   } catch (e) { res.status(500).json({ message: e.message }); }
@@ -9972,10 +7662,6 @@ app.post('/api/chats/:chatId/wallpaper', auth, async (req, res) => {
   try {
     const { chatId } = req.params;
     const { wallpaper_type, wallpaper_value, wallpaper_settings } = req.body;
-
-    if (!(await participacionEnChat(chatId, req.user.id))) {
-      return res.status(403).json({ message: 'No participas en este chat' });
-    }
 
     const { data, error } = await supabase
       .from('chat_participants')
@@ -10031,1012 +7717,6 @@ app.get('/api/chats/:chatId/wallpaper', auth, async (req, res) => {
 });
 
 // ════════════════════════════════════════════════════════════════════
-// GRUPOS: salir, expulsar, ascender, ajustes y enlace de invitacion
-// ════════════════════════════════════════════════════════════════════
-// La app ya llamaba a estas rutas y ninguna existia. `fetch` no lanza con un
-// 404, asi que la pantalla daba por hecho lo que el servidor nunca hizo:
-// decia «has salido del grupo» sin salir, «admin asignado» sin asignar.
-const participacionEnChat = async (chatId, userId) => {
-  // limit(1) y no maybeSingle: una fila duplicada hacia que la consulta
-  // fallara y el socio quedara fuera de su propio grupo.
-  const { data } = await supabase
-    .from('chat_participants')
-    .select('id, role')
-    .eq('chat_id', chatId)
-    .eq('user_id', userId)
-    .limit(1);
-  return (data && data[0]) || null;
-};
-
-const esAdminDeChat = async (chatId, userId) => {
-  const part = await participacionEnChat(chatId, userId);
-  if (!part) return false;
-  if (part.role === 'admin') return true;
-  const { data: chat } = await supabase.from('chats').select('created_by').eq('id', chatId).maybeSingle();
-  return !!chat && String(chat.created_by) === String(userId);
-};
-
-// Permisos granulares del grupo. Viven en chats.settings (JSONB); cuando la
-// columna aun no existe en la base se devuelven los valores por defecto.
-const PERMISOS_GRUPO_DEFECTO = { edit_info: 'admins', add_members: 'all', invite_admins_only: false };
-const chatPermisos = (chat) => {
-  const s = chat && chat.settings && typeof chat.settings === 'object' ? chat.settings : {};
-  return {
-    edit_info: s.edit_info === 'all' ? 'all' : 'admins',
-    add_members: s.add_members === 'admins' ? 'admins' : 'all',
-    invite_admins_only: !!s.invite_admins_only,
-  };
-};
-const isPublicGroupImageUrl = value => typeof value === 'string' && /^https?:\/\/\S+$/i.test(value);
-
-const puedeEditarInfoChat = async (chatId, userId) => {
-  const part = await participacionEnChat(chatId, userId);
-  if (!part) return false;
-  if (part.role === 'admin') return true;
-  const { data: c } = await supabase.from('chats').select('created_by, settings').eq('id', chatId).maybeSingle();
-  if (c && String(c.created_by) === String(userId)) return true;
-  return chatPermisos(c).edit_info === 'all';
-};
-
-// El cliente manda PATCH para renombrar; el servidor solo tenia PUT.
-// Ademas del nombre admite descripcion y respeta el permiso edit_info.
-app.patch('/api/chats/:chatId', auth, async (req, res) => {
-  try {
-    const { chatId } = req.params;
-    const { name, avatar_url, description } = req.body || {};
-
-    if (!(await puedeEditarInfoChat(chatId, req.user.id))) {
-      return res.status(403).json({ message: 'No tienes permiso para editar este grupo' });
-    }
-    if (typeof avatar_url === 'string' && avatar_url !== '' && !isPublicGroupImageUrl(avatar_url)) {
-      return res.status(400).json({ message: 'La imagen del grupo debe ser una URL pública' });
-    }
-
-    const { data: chat } = await supabase
-      .from('chats')
-      .select('id, type')
-      .eq('id', chatId)
-      .maybeSingle();
-    if (!chat) return res.status(404).json({ message: 'Chat no encontrado' });
-    if (chat.type !== 'group') return res.status(400).json({ message: 'Solo se pueden editar grupos' });
-
-    const updates = { updated_at: new Date().toISOString() };
-    if (typeof name === 'string' && name.trim() !== '') updates.name = name.trim();
-    if (typeof avatar_url === 'string' && avatar_url !== '') updates.avatar_url = avatar_url;
-    if (typeof description === 'string') updates.description = description.trim() || null;
-    if (Object.keys(updates).length === 1) {
-      return res.status(400).json({ message: 'Nada que actualizar' });
-    }
-
-    const { data: updated, error } = await supabase
-      .from('chats')
-      .update(updates)
-      .eq('id', chatId)
-      .select()
-      .single();
-    if (error) throw error;
-
-    res.json({ message: 'Grupo actualizado', chat: updated });
-  } catch (e) {
-    console.error('Patch group error:', e);
-    res.status(500).json({ message: e.message });
-  }
-});
-
-// Salir de un grupo: se borra mi participacion, no el grupo ni los mensajes
-// de los demas. Si era el ultimo, el chat se queda sin nadie y se borra.
-app.post('/api/chats/:chatId/leave', auth, async (req, res) => {
-  try {
-    const { chatId } = req.params;
-
-    const mia = await participacionEnChat(chatId, req.user.id);
-    if (!mia) return res.status(404).json({ message: 'No participas en este chat' });
-
-    // Salida guarded: en djangue liquida la deuda antes de quitar la participacion.
-    const { data: resultado, error } = await supabase.rpc('chat_safe_delete', {
-      p_chat_id: chatId, p_user_id: req.user.id, p_permanent: false,
-    });
-    if (error) return djRpcFail(res, error);
-
-    res.json({
-      message: 'Has salido del grupo',
-      left: true,
-      chat_deleted: !!resultado?.chat_deleted,
-      settlement: resultado?.settlement || null,
-    });
-  } catch (e) {
-    console.error('Leave chat error:', e);
-    res.status(500).json({ message: e.message });
-  }
-});
-
-// Expulsar a un miembro: solo un administrador o el creador, y nunca al creador.
-app.delete('/api/chats/:chatId/participants/:userId', auth, async (req, res) => {
-  try {
-    const { chatId, userId } = req.params;
-
-    if (!(await esAdminDeChat(chatId, req.user.id))) {
-      return res.status(403).json({ message: 'Solo un administrador puede expulsar' });
-    }
-    if (String(userId) === String(req.user.id)) {
-      return res.status(400).json({ message: 'Para irte usa salir del grupo' });
-    }
-
-    const { data: chat } = await supabase.from('chats').select('created_by').eq('id', chatId).maybeSingle();
-    if (chat && String(chat.created_by) === String(userId)) {
-      return res.status(400).json({ message: 'No se puede expulsar al creador del grupo' });
-    }
-
-    // En djangue la expulsion liquida la deuda del expulsado (solo owner/secretary).
-    if (await djGrupoPorChat(chatId)) {
-      const { data: r, error: djErr } = await supabase.rpc('dj_guard_chat_action', {
-        p_chat_id: chatId, p_user_id: req.user.id, p_target_id: userId, p_action: 'expel',
-      });
-      if (djErr) return djRpcFail(res, djErr);
-      return res.json({ message: 'Participante eliminado', removed: true, settlement: r?.settlement_amount ?? null });
-    }
-
-    const { data: borrado, error } = await supabase
-      .from('chat_participants')
-      .delete()
-      .eq('chat_id', chatId)
-      .eq('user_id', userId)
-      .select('id')
-      .maybeSingle();
-    if (error) throw error;
-    if (!borrado) return res.status(404).json({ message: 'Ese usuario no esta en el grupo' });
-
-    await supabase.from('message_reads').delete().eq('chat_id', chatId).eq('user_id', userId);
-
-    res.json({ message: 'Participante eliminado', removed: true });
-  } catch (e) {
-    console.error('Remove participant error:', e);
-    res.status(500).json({ message: e.message });
-  }
-});
-
-// Cambiar el rol de un miembro. El creador no se toca desde aqui.
-app.patch('/api/chats/:chatId/participants/:userId/role', auth, async (req, res) => {
-  try {
-    const { chatId, userId } = req.params;
-    const role = String(req.body?.role || '').trim();
-
-    if (role !== 'admin' && role !== 'member') {
-      return res.status(400).json({ message: 'Rol no valido' });
-    }
-    if (!(await esAdminDeChat(chatId, req.user.id))) {
-      return res.status(403).json({ message: 'Solo un administrador puede cambiar roles' });
-    }
-
-    const { data: chat } = await supabase.from('chats').select('created_by').eq('id', chatId).maybeSingle();
-    if (chat && String(chat.created_by) === String(userId)) {
-      return res.status(400).json({ message: 'El creador del grupo siempre es administrador' });
-    }
-
-    const { data: actualizado, error } = await supabase
-      .from('chat_participants')
-      .update({ role })
-      .eq('chat_id', chatId)
-      .eq('user_id', userId)
-      .select('id, role')
-      .maybeSingle();
-    if (error) throw error;
-    if (!actualizado) return res.status(404).json({ message: 'Ese usuario no esta en el grupo' });
-
-    res.json({ message: 'Rol actualizado', role: actualizado.role });
-  } catch (e) {
-    console.error('Change role error:', e);
-    res.status(500).json({ message: e.message });
-  }
-});
-
-// Ajustes del grupo: modo difusion + permisos granulares (quien edita la
-// info, quien añade miembros y quien puede generar el enlace de invitacion).
-app.patch('/api/chats/:chatId/settings', auth, async (req, res) => {
-  try {
-    const { chatId } = req.params;
-
-    if (!(await esAdminDeChat(chatId, req.user.id))) {
-      return res.status(403).json({ message: 'Solo un administrador puede cambiar los ajustes' });
-    }
-
-    const { data: chatRow } = await supabase
-      .from('chats').select('id, broadcast_mode, settings').eq('id', chatId).maybeSingle();
-    if (!chatRow) return res.status(404).json({ message: 'Chat no encontrado' });
-
-    const prev = chatPermisos(chatRow);
-    const permissions = {
-      edit_info: req.body?.edit_info === 'all' || req.body?.edit_info === 'admins' ? req.body.edit_info : prev.edit_info,
-      add_members: req.body?.add_members === 'all' || req.body?.add_members === 'admins' ? req.body.add_members : prev.add_members,
-      invite_admins_only: typeof req.body?.invite_admins_only === 'boolean' ? req.body.invite_admins_only : prev.invite_admins_only,
-    };
-    const broadcast = typeof req.body?.broadcast_mode === 'boolean' ? req.body.broadcast_mode : !!chatRow.broadcast_mode;
-
-    const updates = {
-      updated_at: new Date().toISOString(),
-      broadcast_mode: broadcast,
-      settings: permissions,
-    };
-    let actualizado = null;
-    let error = null;
-    ({ data: actualizado, error } = await supabase
-      .from('chats').update(updates).eq('id', chatId).select('broadcast_mode, settings').maybeSingle());
-    if (error && /settings/.test(String(error.message || ''))) {
-      // La columna settings todavia no esta en la base: se guarda lo esencial.
-      ({ data: actualizado, error } = await supabase
-        .from('chats')
-        .update({ updated_at: updates.updated_at, broadcast_mode: broadcast })
-        .eq('id', chatId).select('broadcast_mode').maybeSingle());
-    }
-    if (error) throw error;
-    if (!actualizado) return res.status(404).json({ message: 'Chat no encontrado' });
-
-    res.json({
-      message: 'Ajustes guardados',
-      broadcast_mode: !!actualizado.broadcast_mode,
-      permissions: chatPermisos(actualizado),
-    });
-  } catch (e) {
-    console.error('Chat settings error:', e);
-    res.status(500).json({ message: e.message });
-  }
-});
-
-// Ficha completa del grupo en una sola llamada: datos, permisos reales,
-// participantes con rol verdadero y, si el chat esta ligado a un djangue,
-// sus cuotas del turno. Los miembros del djangue se fusionan con los
-// participantes del chat para que un grupo vinculado nunca abra vacio.
-app.get('/api/chats/:chatId/info', auth, async (req, res) => {
-  try {
-    const { chatId } = req.params;
-    const miId = String(req.user.id);
-
-    const { data: chat } = await supabase.from('chats').select('*').eq('id', chatId).maybeSingle();
-    if (!chat) return res.status(404).json({ message: 'Chat no encontrado' });
-
-    // Djangue vinculado a este chat (si existe el esquema). Si el vinculo no
-    // esta escrito, se busca por el nombre "💰 Nombre" del chat del djangue.
-    let d = null;
-    try {
-      const { data: djRow } = await supabase
-        .from('djangue_groups').select('id').eq('chat_group_id', chatId).maybeSingle();
-      let djId = djRow?.id || null;
-      if (!djId && String(chat.name || '').startsWith('💰')) {
-        const { data: porNombre } = await supabase
-          .from('djangue_groups').select('id')
-          .eq('name', String(chat.name).replace(/^💰\s*/, '')).maybeSingle();
-        djId = porNombre?.id || null;
-      }
-      if (djId) d = await djCargar(req.user.id, djId);
-    } catch { d = null; }
-    const enDjangue = !!d && ((d.miFila && d.miFila.status !== 'removed') || d.miRol === 'owner' || d.miRol === 'secretary');
-
-    const mia = await participacionEnChat(chatId, req.user.id);
-    const soyCreador = !!chat.created_by && String(chat.created_by) === miId;
-    if (!mia && !soyCreador && !enDjangue) {
-      return res.status(403).json({ message: 'No tienes acceso a este grupo' });
-    }
-
-    // Participantes del chat con su rol real
-    const { data: parts } = await supabase
-      .from('chat_participants').select('user_id, role').eq('chat_id', chatId);
-    const roleMap = {};
-    (parts || []).forEach(p => { roleMap[String(p.user_id)] = p.role; });
-    const creador = chat.created_by ? String(chat.created_by) : null;
-
-    // Los miembros activos del djangue entran tambien aunque el chat viejo
-    // no tenga filas en chat_participants
-    const djIds = enDjangue ? (d.activos || []).map(m => String(m.user_id)) : [];
-    const todosIds = [...new Set([...(parts || []).map(p => String(p.user_id)), ...djIds])];
-
-    const { data: usersRows } = todosIds.length
-      ? await supabase.from('users').select('id, full_name, phone, avatar_url, online_status, last_seen').in('id', todosIds)
-      : { data: [] };
-    const uMap = {};
-    (usersRows || []).forEach(u => { uMap[String(u.id)] = u; });
-
-    // Visibilidad de ultima conexion: la decide el dueno del dato
-    const otrosIds = todosIds.filter(uid => uid !== miId);
-    const visMap = {};
-    if (otrosIds.length) {
-      const { data: prefsRows } = await supabase
-        .from('user_preferences').select('user_id, last_seen_visibility').in('user_id', otrosIds);
-      (prefsRows || []).forEach(p => { visMap[String(p.user_id)] = p.last_seen_visibility; });
-    }
-    let misContactos = new Set();
-    if (Object.values(visMap).includes('contactos')) {
-      const { data: agenda } = await supabase
-        .from('contacts').select('contact_user_id').eq('user_id', req.user.id);
-      misContactos = new Set((agenda || []).map(c => String(c.contact_user_id)));
-    }
-
-    // Estado de cuota del turno por miembro del djangue
-    const djByUser = {};
-    if (enDjangue) {
-      (d.activos || []).forEach(m => {
-        const contrib = (d.delTurno || []).find(c => String(c.user_id) === String(m.user_id));
-        djByUser[String(m.user_id)] = {
-          turn_order: Number(m.turn_order) || null,
-          paid_current_turn: !!contrib && contrib.status === 'paid',
-          has_justified: !!contrib && contrib.status === 'justified',
-          is_current_beneficiary: !!d.beneficiario && String(d.beneficiario.user_id) === String(m.user_id),
-        };
-      });
-    }
-
-    const turnoDe = (uid) => djByUser[uid] && djByUser[uid].turn_order != null ? djByUser[uid].turn_order : 9999;
-    const participants = todosIds.map(uid => {
-      const u = uMap[uid] || {};
-      const esAdminGrupo = roleMap[uid] === 'admin' || (!!creador && uid === creador);
-      const vis = visMap[uid] || 'todos';
-      const oculta = uid !== miId && (vis === 'nadie' || (vis === 'contactos' && !misContactos.has(uid)));
-      return {
-        user_id: uid,
-        full_name: u.full_name || '',
-        phone: u.phone || '',
-        avatar_url: u.avatar_url || '',
-        role: esAdminGrupo ? 'admin' : 'member',
-        is_creator: !!creador && uid === creador,
-        online_status: oculta ? false : estaEnLineaAhora(u.last_seen),
-        last_seen: oculta ? null : (u.last_seen || null),
-        djangue: djByUser[uid] || null,
-      };
-    }).sort((a, b) =>
-      (b.role === 'admin' ? 1 : 0) - (a.role === 'admin' ? 1 : 0) ||
-      turnoDe(a.user_id) - turnoDe(b.user_id) ||
-      (a.full_name || '').localeCompare(b.full_name || ''));
-
-    // Resumen financiero del djangue para la ficha del grupo
-    let djangue = null;
-    if (enDjangue) {
-      const g = d.grupo;
-      const activos = d.activos || [];
-      const delTurno = d.delTurno || [];
-      const pagados = activos.filter(m => {
-        const c = delTurno.find(x => String(x.user_id) === String(m.user_id));
-        return c && c.status === 'paid';
-      }).length;
-      const b = d.beneficiario;
-      const usuB = b ? (d.usuarios?.[b.user_id] || {}) : {};
-      const { data: cycle } = await supabase.from('djangue_cycles').select('status').eq('id', g.current_cycle_id).maybeSingle();
-      djangue = {
-        id: g.id,
-        owner_id: g.owner_id,
-        name: g.name,
-        logo_url: g.logo_url || null,
-        quota_amount: djNum(g.quota_amount),
-        currency: g.currency || 'XAF',
-        frequency: g.frequency || 'monthly',
-        penalty_percent: djNum(g.penalty_percent),
-        current_turn: d.turnoActual || 1,
-        total_turns: Number(g.total_turns) || activos.length,
-        status: g.status || 'active',
-        cycle_status: cycle?.status || null,
-        period_end_date: g.period_end_date || null,
-        beneficiary: b ? { user_id: b.user_id, full_name: usuB.full_name || null, avatar_url: usuB.avatar_url || null } : null,
-        paid_count: pagados,
-        pending_count: Math.max(0, activos.length - pagados - (b ? 1 : 0)),
-        expected_payout: djPozoEsperado(g, activos),
-        my: djByUser[miId] || null,
-      };
-    }
-
-    res.json({
-      id: chat.id,
-      type: chat.type || 'group',
-      name: chat.name,
-      description: chat.description || null,
-      avatar_url: chat.avatar_url || d?.grupo?.logo_url || null,
-      cover_url: chat.cover_url || null,
-      created_by: chat.created_by || null,
-      created_at: chat.created_at || null,
-      broadcast_mode: !!chat.broadcast_mode,
-      ephemeral_seconds: Number(chat.ephemeral_seconds || 0),
-      permissions: chatPermisos(chat),
-      my_role: (roleMap[miId] === 'admin' || (!!creador && miId === creador)) ? 'admin' : 'member',
-      participants,
-      djangue,
-    });
-  } catch (e) {
-    console.error('Chat info error:', e);
-    res.status(500).json({ message: e.message });
-  }
-});
-
-// Enlace de invitacion: el token vive en el chat y no caduca hasta que se
-// cambie. La entrada la da POST /api/chats/join.
-app.post('/api/chats/:chatId/invite-link', auth, async (req, res) => {
-  try {
-    const { chatId } = req.params;
-
-    if (!(await participacionEnChat(chatId, req.user.id))) {
-      return res.status(403).json({ message: 'No participas en este chat' });
-    }
-
-    // Un djangue no se comparte por enlace libre: la entrada es por invitacion.
-    if (await djGrupoPorChat(chatId)) {
-      return res.status(409).json({ message: 'En un djangue se entra por invitación', code: 'DJANGUE_INVITE_REQUIRED' });
-    }
-
-    const { data: chatPerm } = await supabase
-      .from('chats').select('settings').eq('id', chatId).maybeSingle();
-    if (chatPermisos(chatPerm).invite_admins_only && !(await esAdminDeChat(chatId, req.user.id))) {
-      return res.status(403).json({ message: 'Solo un administrador puede generar el enlace' });
-    }
-
-    let { data: chat } = await supabase
-      .from('chats')
-      .select('id, invite_token')
-      .eq('id', chatId)
-      .maybeSingle();
-    if (!chat) return res.status(404).json({ message: 'Chat no encontrado' });
-
-    if (!chat.invite_token) {
-      const token = require('crypto').randomBytes(12).toString('hex');
-      const { data: guardado, error } = await supabase
-        .from('chats')
-        .update({ invite_token: token })
-        .eq('id', chatId)
-        .select('invite_token')
-        .maybeSingle();
-      if (error) throw error;
-      chat = { ...chat, invite_token: guardado?.invite_token || token };
-    }
-
-    const link = `https://egchat.app/join/${chat.invite_token}`;
-    res.json({ link, invite_link: link, token: chat.invite_token });
-  } catch (e) {
-    console.error('Invite link error:', e);
-    res.status(500).json({ message: e.message });
-  }
-});
-
-// Entrar a un grupo con el token del enlace.
-app.post('/api/chats/join', auth, async (req, res) => {
-  try {
-    const token = String(req.body?.token || '').trim();
-    if (!token) return res.status(400).json({ message: 'Token requerido' });
-
-    const { data: chat } = await supabase
-      .from('chats')
-      .select('id, name, type')
-      .eq('invite_token', token)
-      .maybeSingle();
-    if (!chat) return res.status(404).json({ message: 'Enlace no valido' });
-
-    // No se entra a un djangue por token de chat: requiere invitacion aceptada.
-    if (await djGrupoPorChat(chat.id)) {
-      return res.status(409).json({ message: 'En un djangue se entra por invitación', code: 'DJANGUE_INVITE_REQUIRED' });
-    }
-
-    const yaDentro = await participacionEnChat(chat.id, req.user.id);
-    if (!yaDentro) {
-      const { error } = await supabase
-        .from('chat_participants')
-        .insert({ chat_id: chat.id, user_id: req.user.id });
-      if (error) throw error;
-    }
-
-    res.json({ message: 'Dentro del grupo', chat_id: chat.id, chat_name: chat.name || null });
-  } catch (e) {
-    console.error('Join chat error:', e);
-    res.status(500).json({ message: e.message });
-  }
-});
-
-// Mensajes que se autodestruyen: el plazo se guarda en el chat y se aplica al
-// leer, que es lo unico que hace que valga para todos y no solo para el que lo
-// configuro.
-const PLAZOS_EFIMEROS = [0, 30, 60, 300, 3600, 86400, 604800, 7776000];
-app.patch('/api/chats/:chatId/ephemeral', auth, async (req, res) => {
-  try {
-    const { chatId } = req.params;
-    const segundos = Number(req.body?.duration_seconds);
-
-    if (!(await participacionEnChat(chatId, req.user.id))) {
-      return res.status(403).json({ message: 'No participas en este chat' });
-    }
-    if (!PLAZOS_EFIMEROS.includes(segundos)) {
-      return res.status(400).json({ message: 'Plazo no valido' });
-    }
-
-    const { data: actualizado, error } = await supabase
-      .from('chats')
-      .update({ ephemeral_seconds: segundos, updated_at: new Date().toISOString() })
-      .eq('id', chatId)
-      .select('ephemeral_seconds')
-      .maybeSingle();
-    if (error) throw error;
-    if (!actualizado) return res.status(404).json({ message: 'Chat no encontrado' });
-
-    res.json({ duration_seconds: actualizado.ephemeral_seconds });
-  } catch (e) {
-    console.error('Ephemeral error:', e);
-    res.status(500).json({ message: e.message });
-  }
-});
-
-// Reportar un grupo: queda para revision del equipo y no avisa al grupo.
-// Una fila por persona y chat; un segundo reporte actualiza el motivo.
-const MOTIVOS_REPORTE = ['spam', 'inappropriate', 'scam', 'harassment', 'other'];
-async function handleReportChat(req, res) {
-  try {
-    const { chatId } = req.params;
-    const motivo = String(req.body?.reason || '').trim();
-    const reportedUserId = req.body?.reported_user_id || null;
-
-    if (!MOTIVOS_REPORTE.includes(motivo)) {
-      return res.status(400).json({ message: 'Motivo no valido' });
-    }
-
-    const { data: chat } = await supabase
-      .from('chats')
-      .select('id, type, created_by')
-      .eq('id', chatId)
-      .maybeSingle();
-    if (!chat) return res.status(404).json({ message: 'Chat no encontrado' });
-
-    const mia = await participacionEnChat(chatId, req.user.id);
-    const soyCreador = !!chat.created_by && String(chat.created_by) === String(req.user.id);
-    if (!mia && !soyCreador) {
-      return res.status(403).json({ message: 'No participas en este chat' });
-    }
-
-    const { data, error } = await supabase
-      .from('chat_reports')
-      .upsert(
-        {
-          chat_id: chatId,
-          reporter_id: req.user.id,
-          reported_user_id: reportedUserId,
-          reason: motivo,
-          created_at: new Date().toISOString(),
-        },
-        { onConflict: 'chat_id,reporter_id' },
-      )
-      .select('id, reason, reported_user_id')
-      .single();
-    if (error) throw error;
-
-    console.warn('[REPORT] chat id=%s reason=%s reported_user_id=%s', data?.id, data?.reason, data?.reported_user_id);
-    res.json({ message: 'Reporte recibido', reported: true, ok: true });
-  } catch (e) {
-    console.error('Report chat error:', e);
-    const tablaFalta = /chat_reports|does not exist|schema cache/i.test(String(e?.message || ''));
-    res.status(tablaFalta ? 503 : 500).json({
-      message: e.message,
-      code: tablaFalta ? 'TABLE_MISSING' : 'REPORT_FAILED',
-    });
-  }
-}
-// Alias /report y /reports apuntan al mismo handler
-app.post('/api/chats/:chatId/report', auth, handleReportChat);
-app.post('/api/chats/:chatId/reports', auth, handleReportChat);
-
-// Reportar un usuario directamente (desde su perfil, sin chatId)
-app.post('/api/users/:userId/report', auth, async (req, res) => {
-  try {
-    const { userId } = req.params;
-    const { reason, details = '' } = req.body || {};
-    const allowed = new Set(['spam', 'inappropriate', 'scam', 'harassment', 'other', 'comportamiento_inapropiado']);
-    if (!allowed.has(reason)) return res.status(400).json({ message: 'Motivo de denuncia no valido.' });
-    if (!userId || userId === req.user.id) return res.status(400).json({ message: 'Usuario no valido.' });
-    const { data, error } = await supabase.from('chat_reports').insert({
-      chat_id: null,
-      reporter_id: req.user.id,
-      reported_user_id: userId,
-      reason,
-      details: String(details).slice(0, 1000),
-      status: 'open',
-    }).select('id, reason, reported_user_id').single();
-    if (error) throw error;
-    console.warn('[REPORT] id=%s reason=%s reported_user_id=%s', data?.id, data?.reason, data?.reported_user_id);
-    res.status(201).json({ ok: true });
-  } catch (e) { console.error('Create user report error:', e.message); res.status(500).json({ message: 'No se pudo enviar la denuncia.' }); }
-});
-
-// Panel de admin — listado y moderacion de reportes (Apple Guideline 1.2)
-app.get('/api/admin/reports', async (req, res) => {
-  const key = req.headers['x-admin-key'] || req.query.key;
-  if (!isAdminKeyValid(key)) return res.status(403).json({ message: 'Acceso no autorizado.' });
-  try {
-    const { data, error } = await supabase
-      .from('chat_reports')
-      .select('id, status, reason, details, reporter_id, reported_user_id, chat_id, created_at')
-      .order('created_at', { ascending: false });
-    if (error) throw error;
-    res.json(data || []);
-  } catch (e) { console.error('Admin reports list error:', e.message); res.status(500).json({ message: 'No se pudieron cargar los reportes.' }); }
-});
-
-// Panel de admin — datos de un usuario (para el panel de soporte)
-app.get('/api/admin/users/:userId', async (req, res) => {
-  const key = req.headers['x-admin-key'] || req.query.key;
-  if (!isAdminKeyValid(key)) return res.status(403).json({ message: 'Acceso no autorizado.' });
-  const { userId } = req.params;
-  try {
-    const { data, error } = await supabase
-      .from('users')
-      .select('id, full_name, phone, avatar_url, role, online_status, is_suspended, suspension_reason, suspension_requirements, suspended_at, created_at')
-      .eq('id', userId)
-      .maybeSingle();
-    if (error) throw error;
-    if (!data) return res.status(404).json({ message: 'Usuario no encontrado.' });
-    res.json(data);
-  } catch (e) { console.error('Admin user lookup error:', e.message); res.status(500).json({ message: 'No se pudo cargar el usuario.' }); }
-});
-
-// PATCH /api/admin/users/:userId/status — Suspender o reactivar una cuenta
-app.patch('/api/admin/users/:userId/status', async (req, res) => {
-  const key = req.headers['x-admin-key'] || req.body?.adminKey;
-  if (!isAdminKeyValid(key)) return res.status(403).json({ message: 'Acceso no autorizado.' });
-  try {
-    const { userId } = req.params;
-    const { action, reason, requirements } = req.body || {};
-    if (!action || !['suspend', 'unsuspend'].includes(action)) {
-      return res.status(400).json({ error: 'action must be suspend or unsuspend' });
-    }
-    let updateData;
-    if (action === 'suspend') {
-      updateData = {
-        is_suspended: true,
-        suspended_at: new Date().toISOString(),
-        suspension_reason: reason || 'Incumplimiento de las normas de la comunidad.',
-        suspension_requirements: requirements ? requirements : null,
-      };
-    } else {
-      updateData = {
-        is_suspended: false,
-        suspended_at: null,
-        suspension_reason: null,
-        suspension_requirements: null,
-      };
-    }
-    const { error } = await supabase
-      .from('users')
-      .update(updateData)
-      .eq('id', userId);
-    if (error) return res.status(500).json({ error: error.message });
-    // Notificar al usuario por SSE si está conectado
-    if (action === 'suspend') {
-      emitToUser(userId, {
-        type: 'account_suspended',
-        reason: reason || 'Incumplimiento de las normas de la comunidad.',
-        requirements: requirements || [],
-        support_email: 'soporte@egchat.gq',
-      });
-    }
-    return res.json({ ok: true, action, userId });
-  } catch (err) {
-    console.error('[admin/users/:userId/status PATCH]', err.message);
-    return res.status(500).json({ error: err.message });
-  }
-});
-
-// Panel admin — feedback/comentarios de usuarios
-app.get('/api/admin/feedback', async (req, res) => {
-  const key = req.headers['x-admin-key'] || req.query.key;
-  if (!isAdminKeyValid(key)) return res.status(403).json({ message: 'Acceso no autorizado.' });
-  try {
-    const { data, error } = await supabase
-      .from('feedback')
-      .select('id, user_id, category, message, status, created_at')
-      .order('created_at', { ascending: false })
-      .limit(200);
-    if (error) throw error;
-    res.json(data || []);
-  } catch (e) { res.status(500).json({ message: e.message }); }
-});
-
-app.patch('/api/admin/feedback/:id', async (req, res) => {
-  const key = req.headers['x-admin-key'] || req.body?.adminKey;
-  if (!isAdminKeyValid(key)) return res.status(403).json({ message: 'Acceso no autorizado.' });
-  const { status } = req.body || {};
-  const allowed = ['open', 'reviewing', 'resolved', 'dismissed'];
-  if (!allowed.includes(status)) return res.status(400).json({ message: 'Estado no válido.' });
-  try {
-    const { data, error } = await supabase
-      .from('feedback')
-      .update({ status })
-      .eq('id', req.params.id)
-      .select('id, status').single();
-    if (error) throw error;
-    res.json({ ok: true, feedback: data });
-  } catch (e) { res.status(500).json({ message: e.message }); }
-});
-
-app.get('/api/admin/users', async (req, res) => {
-  const key = req.headers['x-admin-key'] || req.query.key;
-  if (!isAdminKeyValid(key)) return res.status(403).json({ message: 'Acceso no autorizado.' });
-  try {
-    const { data, error } = await supabase
-      .from('users')
-      .select('id, full_name, phone, avatar_url, role, online_status, created_at')
-      .order('created_at', { ascending: false })
-      .limit(100);
-    if (error) throw error;
-    res.json(data || []);
-  } catch (e) { console.error('Admin users list error:', e.message); res.status(500).json({ message: 'No se pudo cargar la lista de usuarios.' }); }
-});
-
-app.patch('/api/admin/reports/:reportId', async (req, res) => {
-  const key = req.headers['x-admin-key'] || req.body?.adminKey;
-  if (!isAdminKeyValid(key)) return res.status(403).json({ message: 'Acceso no autorizado.' });
-  const { reportId } = req.params;
-  const { status } = req.body || {};
-  const allowedStatuses = ['reviewing', 'resolved', 'dismissed'];
-  if (!allowedStatuses.includes(status)) return res.status(400).json({ message: `Estado no valido. Valores permitidos: ${allowedStatuses.join(', ')}.` });
-  try {
-    const { data, error } = await supabase
-      .from('chat_reports')
-      .update({ status })
-      .eq('id', reportId)
-      .select('id, status')
-      .single();
-    if (error) throw error;
-    res.json({ ok: true, report: data });
-  } catch (e) { console.error('Admin patch report error:', e.message); res.status(500).json({ message: 'No se pudo actualizar el reporte.' }); }
-});
-
-// ════════════════════════════════════════════════════════════════════
-// MENSAJES: reacciones, acuses de lectura, busqueda y edicion
-// ════════════════════════════════════════════════════════════════════
-const mensajeConAcceso = async (messageId, userId) => {
-  const { data: msg } = await supabase
-    .from('messages')
-    .select('id, chat_id, sender_id, text, created_at')
-    .eq('id', messageId)
-    .maybeSingle();
-  if (!msg) return { msg: null, acceso: false };
-  const acceso = !!(await participacionEnChat(msg.chat_id, userId));
-  return { msg, acceso };
-};
-
-app.get('/api/messages/:messageId/reactions', auth, async (req, res) => {
-  try {
-    const { msg, acceso } = await mensajeConAcceso(req.params.messageId, req.user.id);
-    if (!msg) return res.status(404).json({ message: 'Mensaje no encontrado' });
-    if (!acceso) return res.status(403).json({ message: 'No tienes acceso a este chat' });
-
-    const { data, error } = await supabase
-      .from('message_reactions')
-      .select('emoji, user_id, created_at')
-      .eq('message_id', msg.id)
-      .order('created_at', { ascending: true });
-    if (error) throw error;
-
-    res.json(data || []);
-  } catch (e) {
-    console.error('Get reactions error:', e);
-    res.status(500).json({ message: e.message });
-  }
-});
-
-// Alterna mi reaccion: si ya estaba, la quita; si no, la pone.
-app.post('/api/messages/:messageId/reactions', auth, async (req, res) => {
-  try {
-    const emoji = String(req.body?.emoji || '').trim();
-    if (!emoji || emoji.length > 16) return res.status(400).json({ message: 'Emoji no valido' });
-
-    const { msg, acceso } = await mensajeConAcceso(req.params.messageId, req.user.id);
-    if (!msg) return res.status(404).json({ message: 'Mensaje no encontrado' });
-    if (!acceso) return res.status(403).json({ message: 'No tienes acceso a este chat' });
-
-    const { data: existente } = await supabase
-      .from('message_reactions')
-      .select('id')
-      .eq('message_id', msg.id)
-      .eq('user_id', req.user.id)
-      .eq('emoji', emoji)
-      .maybeSingle();
-
-    if (existente) {
-      const { error } = await supabase.from('message_reactions').delete().eq('id', existente.id);
-      if (error) throw error;
-      return res.json({ added: false, emoji });
-    }
-
-    const { error } = await supabase
-      .from('message_reactions')
-      .insert({ message_id: msg.id, user_id: req.user.id, emoji });
-    if (error) throw error;
-
-    res.json({ added: true, emoji });
-  } catch (e) {
-    console.error('Toggle reaction error:', e);
-    res.status(500).json({ message: e.message });
-  }
-});
-
-app.delete('/api/messages/:messageId/reactions/:emoji', auth, async (req, res) => {
-  try {
-    const emoji = String(req.params.emoji || '').trim();
-    if (!emoji) return res.status(400).json({ message: 'Emoji no valido' });
-
-    const { msg, acceso } = await mensajeConAcceso(req.params.messageId, req.user.id);
-    if (!msg) return res.status(404).json({ message: 'Mensaje no encontrado' });
-    if (!acceso) return res.status(403).json({ message: 'No tienes acceso a este chat' });
-
-    const { error } = await supabase
-      .from('message_reactions')
-      .delete()
-      .eq('message_id', msg.id)
-      .eq('user_id', req.user.id)
-      .eq('emoji', emoji);
-    if (error) throw error;
-
-    res.json({ removed: true, emoji });
-  } catch (e) {
-    console.error('Delete reaction error:', e);
-    res.status(500).json({ message: e.message });
-  }
-});
-
-// Acuses: quien ha leido este mensaje. `message_reads` guarda el ultimo
-// mensaje leido por persona, no una fila por mensaje.
-app.get('/api/messages/:messageId/receipts', auth, async (req, res) => {
-  try {
-    const { msg, acceso } = await mensajeConAcceso(req.params.messageId, req.user.id);
-    if (!msg) return res.status(404).json({ message: 'Mensaje no encontrado' });
-    if (!acceso) return res.status(403).json({ message: 'No tienes acceso a este chat' });
-
-    const { data: parts } = await supabase
-      .from('chat_participants')
-      .select('user_id')
-      .eq('chat_id', msg.chat_id);
-    const otros = (parts || [])
-      .map(p => p.user_id)
-      .filter(id => String(id) !== String(req.user.id));
-    if (otros.length === 0) return res.json([]);
-
-    const { data: lecturas } = await supabase
-      .from('message_reads')
-      .select('user_id, last_read_message_id, read_at')
-      .eq('chat_id', msg.chat_id)
-      .in('user_id', otros);
-
-    const lecturasPorUsuario = {};
-    (lecturas || []).forEach(l => { lecturasPorUsuario[String(l.user_id)] = l; });
-
-    const { data: usuarios } = await supabase
-      .from('users')
-      .select('id, full_name, avatar_url')
-      .in('id', otros);
-    const usuariosPorId = {};
-    (usuarios || []).forEach(u => { usuariosPorId[String(u.id)] = u; });
-
-    const leidoEn = new Date(msg.created_at).getTime();
-    const receipts = otros.map(id => {
-      const lectura = lecturasPorUsuario[String(id)];
-      const porId = lectura && String(lectura.last_read_message_id) === String(msg.id);
-      const porFecha = lectura && lectura.read_at && new Date(lectura.read_at).getTime() >= leidoEn;
-      const u = usuariosPorId[String(id)] || {};
-      return {
-        user_id: id,
-        full_name: u.full_name || '',
-        avatar_url: u.avatar_url || '',
-        read_at: porId || porFecha ? (lectura.read_at || new Date().toISOString()) : null,
-      };
-    });
-
-    res.json(receipts);
-  } catch (e) {
-    console.error('Receipts error:', e);
-    res.status(500).json({ message: e.message });
-  }
-});
-
-// Busqueda de mensajes solo en los chats donde participo.
-app.get('/api/messages/search', auth, async (req, res) => {
-  try {
-    const q = String(req.query.q || '').trim();
-    if (q.length < 2) return res.json([]);
-    const limite = Math.min(parseInt(req.query.limit) || 30, 50);
-
-    const { data: parts } = await supabase
-      .from('chat_participants')
-      .select('chat_id')
-      .eq('user_id', req.user.id);
-    const chatIds = (parts || []).map(p => p.chat_id);
-    if (chatIds.length === 0) return res.json([]);
-
-    const { data: msgs, error } = await supabase
-      .from('messages')
-      .select('id, chat_id, sender_id, text, type, created_at')
-      .in('chat_id', chatIds)
-      .ilike('text', `%${q}%`)
-      .order('created_at', { ascending: false })
-      .limit(limite);
-    if (error) throw error;
-
-    const encontrados = msgs || [];
-    if (encontrados.length === 0) return res.json([]);
-
-    const senderIds = [...new Set(encontrados.map(m => m.sender_id).filter(Boolean))];
-    const chatIdsConResultado = [...new Set(encontrados.map(m => m.chat_id))];
-
-    const [{ data: senders }, { data: chats }] = await Promise.all([
-      supabase.from('users').select('id, full_name, avatar_url').in('id', senderIds),
-      supabase.from('chats').select('id, name, type, avatar_url').in('id', chatIdsConResultado),
-    ]);
-    const senderPorId = {};
-    (senders || []).forEach(u => { senderPorId[String(u.id)] = u; });
-    const chatPorId = {};
-    (chats || []).forEach(c => { chatPorId[String(c.id)] = c; });
-
-    res.json(encontrados.map(m => ({
-      ...m,
-      sender: senderPorId[String(m.sender_id)] || null,
-      chat: chatPorId[String(m.chat_id)] || null,
-      edited: false,
-    })));
-  } catch (e) {
-    console.error('Search messages error:', e);
-    res.status(500).json({ message: e.message });
-  }
-});
-
-// Editar un mensaje: solo el que lo escribio y solo el texto.
-app.patch('/api/messages/:messageId', auth, async (req, res) => {
-  try {
-    const text = typeof req.body?.text === 'string' ? req.body.text.trim() : '';
-    if (!text) return res.status(400).json({ message: 'Texto requerido' });
-    if (text.length > 4096) return res.status(400).json({ message: 'Texto demasiado largo' });
-
-    const { data: msg } = await supabase
-      .from('messages')
-      .select('id, chat_id, sender_id')
-      .eq('id', req.params.messageId)
-      .maybeSingle();
-    if (!msg) return res.status(404).json({ message: 'Mensaje no encontrado' });
-    if (String(msg.sender_id) !== String(req.user.id)) {
-      return res.status(403).json({ message: 'Solo puedes editar tus mensajes' });
-    }
-
-    const { data: editado, error } = await supabase
-      .from('messages')
-      .update({ text, edited_at: new Date().toISOString() })
-      .eq('id', msg.id)
-      .select('id, chat_id, sender_id, text, type, created_at, edited_at')
-      .maybeSingle();
-    if (error) throw error;
-
-    const { data: sender } = await supabase
-      .from('users')
-      .select('id, full_name, avatar_url')
-      .eq('id', msg.sender_id)
-      .maybeSingle();
-
-    res.json({ ...editado, edited: true, sender: sender || null });
-  } catch (e) {
-    console.error('Edit message error:', e);
-    res.status(500).json({ message: e.message });
-  }
-});
-
-// ════════════════════════════════════════════════════════════════════
-// STICKERS
-// ════════════════════════════════════════════════════════════════════
-// El panel de stickers pedia este catalogo y no existia: cada apertura caia
-// al catalogo local y los packs del servidor no aparecian nunca. Si la tabla
-// no esta, se responde error para que el cliente use el catalogo local en vez
-// de pintar una lista vacia.
-app.get('/api/stickers/catalog', auth, async (req, res) => {
-  try {
-    const { data, error } = await supabase
-      .from('sticker_packs')
-      .select('*')
-      .order('name', { ascending: true });
-    if (error) {
-      return res.status(502).json({ error: 'STICKERS_SIN_TABLA', message: error.message });
-    }
-    res.json((data || []).filter(p => p.is_active !== false));
-  } catch (e) {
-    res.status(502).json({ error: 'STICKERS_FALLO', message: e.message });
-  }
-});
-
-// ════════════════════════════════════════════════════════════════════
 // NOTIFICACIONES
 // ════════════════════════════════════════════════════════════════════
 app.get('/api/notifications', auth, async (req, res) => {
@@ -11073,60 +7753,12 @@ app.get('/api/notifications', auth, async (req, res) => {
 // ════════════════════════════════════════════════════════════════════
 // CONTACTOS CON FOTO Y PERFIL
 // ════════════════════════════════════════════════════════════════════
-// Perfil público de un usuario. La pantalla de chat consulta aqui cada 15s
-// para pintar "en linea" y "visto por ultima vez": antes la consulta no traia
-// ni online_status ni last_seen, asi que todo el mundo salia desconectado.
-const VENTANA_EN_LINEA_MS = 150000;
-
-const estaEnLineaAhora = (lastSeen) => {
-  if (!lastSeen) return false;
-  return Date.now() - new Date(lastSeen).getTime() < VENTANA_EN_LINEA_MS;
-};
-
+// Perfil público de un usuario
 app.get('/api/users/:userId', auth, async (req, res) => {
   try {
-    const { data } = await supabase
-      .from('users')
-      .select('id, phone, full_name, avatar_url, created_at, online_status, last_seen')
-      .eq('id', req.params.userId)
-      .single();
+    const { data } = await supabase.from('users').select('id, phone, full_name, avatar_url, created_at').eq('id', req.params.userId).single();
     if (!data) return res.status(404).json({ message: 'Usuario no encontrado' });
-
-    const uid = String(data.id);
-    const yoId = String(req.user.id);
-    if (uid === yoId) {
-      return res.json({ ...data, online_status: true, last_seen_visibility: 'todos' });
-    }
-
-    // La visibilidad la decide el dueño del dato: 'nadie' oculta siempre y
-    // 'contactos' solo enseña a quien lo tiene en su agenda.
-    const { data: pref } = await supabase
-      .from('user_preferences')
-      .select('last_seen_visibility')
-      .eq('user_id', uid)
-      .maybeSingle();
-    let vis = pref?.last_seen_visibility || 'todos';
-    if (!['todos', 'contactos', 'nadie'].includes(vis)) vis = 'todos';
-
-    let oculta = vis === 'nadie';
-    if (vis === 'contactos') {
-      const { data: enAgenda } = await supabase
-        .from('contacts')
-        .select('id')
-        .eq('user_id', req.user.id)
-        .eq('contact_user_id', uid)
-        .maybeSingle();
-      oculta = !enAgenda;
-    }
-
-    // online_status se queda en true desde el ultimo latido y nadie lo apaga:
-    // lo que vale es la marca de tiempo, no la bandera.
-    res.json({
-      ...data,
-      online_status: oculta ? false : estaEnLineaAhora(data.last_seen),
-      last_seen: oculta ? null : (data.last_seen || null),
-      last_seen_visibility: vis,
-    });
+    res.json(data);
   } catch (e) { res.status(500).json({ message: e.message }); }
 });
 
@@ -11145,9 +7777,7 @@ const ensureSpacesSchema = async () => {
   for (const t of ['spaces', 'space_follows', 'space_posts', 'space_post_likes', 'space_post_comments', 'stories',
                    'moments', 'moment_likes', 'moment_comments', 'live_streams']) {
     try {
-      // moment_likes nace con clave compuesta (moment_id, user_id) y sin `id` en
-      // la base que ya tenia la tabla antes de E1: sondear `id` la daba por rota.
-      const { error } = await supabase.from(t).select(t === 'moment_likes' ? 'moment_id' : 'id').limit(1);
+      const { error } = await supabase.from(t).select('id').limit(1);
       if (error) faltan.push(`${t}: ${error.message}`);
     } catch (e) {
       faltan.push(`${t}: ${e.message}`);
@@ -11559,7 +8189,7 @@ app.patch('/api/moments/:id', auth, async (req, res) => {
     const { data: autor } = await supabase
       .from('users').select('id, full_name, avatar_url').eq('id', data.user_id).single();
     const { data: misLikes } = await supabase
-      .from('moment_likes').select('moment_id').eq('moment_id', data.id).eq('user_id', req.user.id).maybeSingle();
+      .from('moment_likes').select('id').eq('moment_id', data.id).eq('user_id', req.user.id).maybeSingle();
     res.json(momentoSinComentarios(data, { [data.user_id]: autor || {} }, new Set(misLikes ? [data.id] : [])));
   } catch (e) { res.status(500).json({ message: e.message }); }
 });
@@ -11582,20 +8212,16 @@ app.post('/api/moments/:id/like', auth, async (req, res) => {
   try {
     const { id } = req.params;
     const userId = req.user.id;
-    // La clave del like es el par (moment_id, user_id): esa tabla puede no tener
-    // columna `id`, y pedirla hacia que el alta saliera como error de columna y
-    // el borrado del like existente no encontrara nada.
     const { data: existing } = await supabase
-      .from('moment_likes').select('moment_id').eq('moment_id', id).eq('user_id', userId).maybeSingle();
+      .from('moment_likes').select('id').eq('moment_id', id).eq('user_id', userId).single();
     if (existing) {
-      const { error } = await supabase.from('moment_likes').delete().eq('moment_id', id).eq('user_id', userId);
-      if (error) throw error;
+      await supabase.from('moment_likes').delete().eq('id', existing.id);
     } else {
       const { error } = await supabase.from('moment_likes').insert({ moment_id: id, user_id: userId });
       if (error) throw error;
     }
     const { count } = await supabase
-      .from('moment_likes').select('moment_id', { count: 'exact', head: true }).eq('moment_id', id);
+      .from('moment_likes').select('id', { count: 'exact', head: true }).eq('moment_id', id);
     res.json({ liked: !existing, likes: count || 0 });
   } catch (e) { res.status(500).json({ message: e.message }); }
 });
@@ -11953,16 +8579,10 @@ app.get('/api/stories', auth, async (req, res) => {
 
 app.post('/api/stories', auth, async (req, res) => {
   try {
-    const { media, type = 'text', music } = req.body;
+    const { media, type = 'text' } = req.body;
     if (!media) return res.status(400).json({ message: 'media requerido' });
     const expiresAt = new Date(Date.now() + 24 * 3600 * 1000).toISOString();
-    // La música va dentro de cada slide. El campo media ya es JSON y se
-    // conserva al añadir estados posteriores, sin necesitar una migración de
-    // base de datos ni perder la canción para los demás dispositivos.
-    const newSlides = (Array.isArray(media) ? media : [media]).map((slide) => {
-      if (!music || !slide || typeof slide !== 'object' || Array.isArray(slide)) return slide;
-      return { ...slide, music: slide.music || music };
-    });
+    const newSlides = Array.isArray(media) ? media : [media];
 
     // Upsert: añadir a story activa existente o crear nueva
     const { data: existing } = await supabase
@@ -12093,6 +8713,33 @@ app.post('/api/stories/:storyId/react', auth, async (req, res) => {
 // ════════════════════════════════════════════════════════════════════
 // START
 // ════════════════════════════════════════════════════════════════════
+const updateUserVersions = async () => {
+  const isPlaceholderSupabase =
+    !process.env.SUPABASE_URL ||
+    !process.env.SUPABASE_SERVICE_KEY ||
+    process.env.SUPABASE_URL.includes('TU_PROYECTO') ||
+    process.env.SUPABASE_SERVICE_KEY.includes('TU_SERVICE_ROLE_KEY');
+
+  if (isPlaceholderSupabase) {
+    console.warn('Skipping user version update: Supabase credentials are missing or placeholder values.');
+    return;
+  }
+
+  try {
+    const { error } = await supabase.from('users').update({ app_version: APP_VERSION });
+    if (error) {
+      const missingColumn = /column \"app_version\".*does not exist/i.test(error.message || '');
+      console.warn('User versions update not completed:', error.message);
+      if (missingColumn) {
+        console.warn('The users table is missing the app_version column. Add it before retrying.');
+      }
+      return;
+    }
+    console.log(`Updated app_version for all users to ${APP_VERSION}.`);
+  } catch (e) {
+    console.warn('Failed updating user versions:', e.message);
+  }
+};
 
 // ─── WebRTC Signaling — persistido en Supabase ───────────────────────────────
 
@@ -12276,7 +8923,11 @@ const getApnsVoipJwt = () => {
   if (!keyP8.includes('BEGIN PRIVATE KEY')) return null;
 
   try {
-    _apnsVoipJwt = jwt.sign({ iss: teamId, iat: now }, keyP8, {
+    // APNs rechaza el proveedor completo si su reloj ve un `iat` futuro. Dejar
+    // un pequeño margen no reduce la validez del JWT (Apple admite hasta una
+    // hora) y evita que un desfase de reloj de Render corte todas las llamadas.
+    const issuedAt = now - 60;
+    _apnsVoipJwt = jwt.sign({ iss: teamId, iat: issuedAt }, keyP8, {
       algorithm: 'ES256',
       header: { alg: 'ES256', kid: keyId },
     });
@@ -12288,15 +8939,10 @@ const getApnsVoipJwt = () => {
   }
 };
 
-/**
- * Un POST a APNs para un token device. Nunca rechaza: devuelve {ok, reason}.
- * Por defecto habla VoIP (lo que usaba solo este módulo); con `opts` sirve
- * también para avisos normales en la app (alert + topic del bundle principal).
- */
-const sendApnsVoip = (deviceToken, apnsJwt, payload, opts = {}) => new Promise((resolve) => {
+/** Un POST a APNs para un token device. Nunca rechaza: devuelve {ok, reason}. */
+const sendApnsVoip = (deviceToken, apnsJwt, payload, pushType = 'voip') => new Promise((resolve) => {
   const host   = APNS_VOIP_HOSTS[process.env.APNS_ENV] || APNS_VOIP_HOSTS.production;
   const bundle = process.env.APNS_BUNDLE_ID || 'com.jallzstores.egchat';
-  const pushType = opts.pushType || 'voip';
   const client = http2.connect(`https://${host}`);
 
   let settled = false;
@@ -12317,12 +8963,9 @@ const sendApnsVoip = (deviceToken, apnsJwt, payload, opts = {}) => new Promise((
     ':authority':       host,
     'authorization':    `bearer ${apnsJwt}`,
     'apns-push-type':   pushType,
-    'apns-topic':       opts.topic || (pushType === 'voip' ? `${bundle}.voip` : bundle),
-    'apns-priority':    opts.priority || '10',
-    'apns-expiration':  String(Math.floor(Date.now() / 1000) + (opts.ttlSeconds ?? 90)),
-    ...(opts.collapseId
-      ? { 'apns-collapse-id': String(opts.collapseId).slice(0, 64) }
-      : {}),
+    'apns-topic':       pushType === 'voip' ? `${bundle}.voip` : bundle,
+    'apns-priority':    '10',
+    'apns-expiration':  String(Math.floor(Date.now() / 1000) + (pushType === 'voip' ? 90 : payload.notificationType === 'incoming_call' ? 120 : 86400)),
     'content-type':     'application/json',
   });
 
@@ -12392,11 +9035,11 @@ const sendVoipPushToUser = async (userId, call) => {
  */
 const sendVoipSignalToUsers = async (userIds, callId, type, reason) => {
   try {
-    // Un VoIP push obliga al binario a reportar una interacción de CallKit. Los
-    // iPhone con 126/127 no leen `notificationType` y abrirían una llamada
-    // fantasma, así que la señal no se emite solo porque existan las claves
-    // APNs: hace falta además VOIP_SIGNAL_ENABLED=1, cuando el grupo esté en 129.
-    if (process.env.VOIP_SIGNAL_ENABLED !== '1') {
+    // Los binarios actuales interpretan notificationType/status y usan este
+    // push para cerrar CallKit aunque la app esté suspendida. Se permite
+    // desactivarlo de forma explícita para una reversión de emergencia, pero
+    // no debe depender de una variable olvidada en Render.
+    if (process.env.VOIP_SIGNAL_ENABLED === '0') {
       return { configured: false, delivered: false, reason: 'signal_disabled' };
     }
     const apnsJwt = getApnsVoipJwt();
@@ -12440,11 +9083,47 @@ const sendVoipSignalToUsers = async (userIds, callId, type, reason) => {
 };
 
 /**
- * Entrega la llamada a todas las plataformas del destinatario en una sola
- * llamada a la Edge Function. Si no está disponible, conserva APNs VoIP y el
- * respaldo directo para no perder CallKit ni Android.
+ * Entrega una llamada entrante por el mejor canal disponible, en este orden:
+ *   1. APNs VoIP directo (abre la ventana de CallKit con el teléfono bloqueado)
+ *   2. Edge Function deliver-call-push (si Render tiene SERVICE_TOKEN configurado)
+ *   3. Banner por Expo Push (comportamiento clásico)
+ * Solo se usa un canal: si el anterior entregó, se corta para no timbrar dos veces.
  */
 const deliverIncomingCall = async (targetUserId, call) => {
+  const voip = await sendVoipPushToUser(targetUserId, call);
+  if (voip.delivered) return { channel: 'voip', delivered: true };
+
+  // Android necesita el FCM data-only directo: es el que despierta
+  // EGChatFirebaseMessagingService y muestra la actividad de llamada con la
+  // aplicación cerrada. La Edge Function puede confirmar un envío Expo sin
+  // que ese receptor nativo llegue a ejecutarse; por eso no se usa como canal
+  // terminal cuando hay un token FCM Android registrado.
+  const { data: targetTokens, error: targetTokensError } = await supabase
+    .from('expo_push_tokens')
+    .select('token_type, platform')
+    .eq('user_id', targetUserId)
+    .neq('is_active', false);
+  if (targetTokensError) {
+    console.warn('[deliver] No se pudieron consultar los tokens destino:', targetTokensError.message);
+  }
+  const hasAndroidFcm = (targetTokens || []).some((token) =>
+    token.platform === 'android' && token.token_type === 'fcm'
+  );
+  const sendDirectCallPush = async () => {
+    const isVideo = call.callType === 'video';
+    await sendPushToUser(targetUserId, {
+      title: isVideo ? `📹 Videollamada de ${call.callerName}` : `📞 Llamada de ${call.callerName}`,
+      body:  isVideo ? 'Toca para responder la videollamada' : 'Toca para responder la llamada',
+      tag: `call-${call.callId}`, requireInteraction: true,
+      ...call,
+      notificationType: 'incoming_call',
+    });
+  };
+  if (hasAndroidFcm) {
+    await sendDirectCallPush();
+    return { channel: 'fcm-direct', delivered: true };
+  }
+
   const edgeFnUrl = process.env.SUPABASE_URL
     ? `${process.env.SUPABASE_URL}/functions/v1/deliver-call-push`
     : null;
@@ -12467,107 +9146,19 @@ const deliverIncomingCall = async (targetUserId, call) => {
       if (edgeRes.ok) {
         const r = await edgeRes.json().catch(() => ({}));
         const s = r.results_summary || {};
-        const voipSent = Number(s.voip_sent || 0);
-        const fcmSent = Number(s.fcm_sent || 0);
-        const expoSent = Number(s.expo_sent || 0);
-        if (r.delivered || voipSent > 0 || fcmSent > 0 || expoSent > 0) {
-          const channel = voipSent > 0 && fcmSent > 0
-            ? 'edge-native'
-            : voipSent > 0
-              ? 'edge-voip'
-              : fcmSent > 0
-                ? 'edge-fcm'
-                : 'edge-expo';
-          return { channel, delivered: true };
-        }
+        if (s.voip_sent > 0) return { channel: 'edge-voip', delivered: true };
+        if (s.fcm_sent > 0 || s.expo_sent > 0) return { channel: 'edge-banner', delivered: true };
       }
     } catch (e) {
-      console.warn('[deliver] Edge Function falló, se usa respaldo directo:', e.message);
+      console.warn('[deliver] Edge Function falló, se usa banner:', e.message);
     }
   }
 
-  const voip = await sendVoipPushToUser(targetUserId, call);
-  const isVideo = call.callType === 'video';
-  await sendPushToUser(targetUserId, {
-    title: isVideo ? `📹 Videollamada de ${call.callerName}` : `📞 Llamada de ${call.callerName}`,
-    body:  isVideo ? 'Toca para responder la videollamada' : 'Toca para responder la llamada',
-    tag: `call-${call.callId}`, requireInteraction: true,
-    ...call,
-    notificationType: 'incoming_call',
-  });
-  return { channel: voip.delivered ? 'voip+banner' : 'banner', delivered: true };
+  await sendDirectCallPush();
+  return { channel: 'banner', delivered: true };
 };
 
 // Iniciar llamada — caller envía offer + push al destinatario
-// ─────────────────────────────────────────────────────────────────────────────
-// AVISO DE LLAMADA PERDIDA
-//
-// Con la app cerrada el callee no veía absolutamente nada cuando no atendía:
-// el push VoIP solo mantiene la ventana de CallKit mientras el teléfono está
-// despierto con el timbre, y el SSE muere con la app. Este aviso es el que
-// pinta «Llamada perdida» en la pantalla bloqueada, con la foto y el nombre
-// de quien llamó. Se emite una sola vez por llamada y nunca si llegó a
-// conectarse (esa ya deja su rastro en el chat).
-// ─────────────────────────────────────────────────────────────────────────────
-const CALL_OUTCOME_NOTIFIED = new Map();
-const isFirstCallOutcomeNotice = (callId) => {
-  const now = Date.now();
-  for (const [key, ts] of CALL_OUTCOME_NOTIFIED) {
-    if (now - ts > 6 * 3600 * 1000) CALL_OUTCOME_NOTIFIED.delete(key);
-  }
-  if (CALL_OUTCOME_NOTIFIED.has(callId)) return false;
-  CALL_OUTCOME_NOTIFIED.set(callId, now);
-  return true;
-};
-
-const sendCallOutcomePush = async (callId, reason) => {
-  try {
-    if (!callId || !isFirstCallOutcomeNotice(String(callId))) return;
-    const { data: cs } = await supabase
-      .from('call_sessions')
-      .select('call_id, caller_id, target_user_id, type, status, connected_at')
-      .eq('call_id', String(callId))
-      .maybeSingle();
-    if (!cs) return;
-
-    const answered = !!cs.connected_at
-      || ['accepted', 'connecting', 'connected', 'reconnecting'].includes(String(cs.status || ''));
-    if (answered) return;
-
-    // Si quien colgó fue el propio destinatario (rechazo explícito), ya lo
-    // sabe y no se le vuelve a avisar.
-    if (String(reason || '') === 'rejected') return;
-    if (!cs.target_user_id) return;
-
-    const { data: caller } = await supabase
-      .from('users').select('id, full_name, avatar_url').eq('id', cs.caller_id).maybeSingle();
-    const isVideo = cs.type === 'video';
-
-    // Si la sesión no llegó a establecerse pero el usuario que llamaba colgó
-    // (o la otra parte cerró la UI), no es una llamada perdida: fue cancelada.
-    // "Llamada perdida" queda reservada para expiraciones reales (`missed`).
-    const wasMissed = String(reason || '') === 'missed';
-    const summary = wasMissed
-      ? (isVideo ? 'Videollamada perdida' : 'Llamada perdida')
-      : (isVideo ? 'Videollamada cancelada' : 'Llamada cancelada');
-
-    await sendPushToUser(String(cs.target_user_id), {
-      title:        caller?.full_name || 'EGChat',
-      body:         summary,
-      notificationType: 'call_summary',
-      messageType:  'call',
-      senderName:   caller?.full_name || 'EGChat',
-      senderId:     String(caller?.id || cs.caller_id || ''),
-      senderAvatar: caller?.avatar_url || '',
-      callId:       String(callId),
-      callType:     isVideo ? 'video' : 'audio',
-    });
-    console.log(`[call/summary] ${callId} (${reason || 'sin motivo'}) avisada como perdida`);
-  } catch (e) {
-    console.warn('[call/summary]', e.message);
-  }
-};
-
 // ─────────────────────────────────────────────────────────────────────────────
 // LLAMADAS WebRTC — Señalización y gestión de estado
 //
@@ -12680,33 +9271,25 @@ app.post('/api/call/answer', auth, async (req, res) => {
       }).eq('call_id', callId);
     }
 
-    // Enviar el mismo broadcast por REST evita el teardown defectuoso de Phoenix.
+    // FIX: Enviar broadcast instantáneo CON EL ANSWER para parar el tono y conectar inmediatamente
+    // Esto es mucho más rápido (< 50ms) que postgres_changes (200-500ms) + elimina el fetch extra
     try {
-      const broadcastRes = await fetch(new URL('realtime/v1/api/broadcast', SUPABASE_URL), {
-        method: 'POST',
-        headers: {
-          apikey: SUPABASE_API_KEY,
-          Authorization: `Bearer ${SUPABASE_API_KEY}`,
-          'Content-Type': 'application/json',
-        },
-        body: JSON.stringify({
-          messages: [{
-            topic: `call-state:${callId}`,
-            event: 'call_status',
-            payload: {
-              status: 'accepted',
-              callId,
-              answer: answer ? JSON.parse(JSON.stringify(answer)) : null,
-            },
-            private: false,
-          }],
-        }),
-        signal: AbortSignal.timeout(10000),
+      const channel = supabase.channel(`call-state:${callId}`, {
+        config: { broadcast: { self: false } }
       });
-      if (broadcastRes.status !== 202) {
-        throw new Error(`Supabase respondió ${broadcastRes.status} ${broadcastRes.statusText}`);
-      }
+      await channel.subscribe();
+      await channel.send({
+        type: 'broadcast',
+        event: 'call_status',
+        payload: { 
+          status: 'accepted', 
+          callId,
+          answer: answer ? JSON.parse(JSON.stringify(answer)) : null  // Incluir el answer en el broadcast
+        }
+      });
       console.log(`[call/answer] Broadcast sent: accepted with answer for ${callId}`);
+      // Limpiar el canal después de enviar
+      setTimeout(() => supabase.removeChannel(channel), 1000);
     } catch (broadcastErr) {
       console.warn('[call/answer] Broadcast failed:', broadcastErr.message);
     }
@@ -12799,7 +9382,6 @@ app.delete('/api/call/:callId', auth, async (req, res) => {
     }
 
     await notifyCallPeer(req.params.callId, req.user.id, { type: 'call_ended', callId: req.params.callId, reason, ts: Date.now() });
-    await sendCallOutcomePush(req.params.callId, reason);
 
     res.json({ ok: true, idempotent: data && data.idempotent ? true : false, duration_seconds: data && data.duration_seconds ? data.duration_seconds : 0 });
   } catch (e) {
@@ -12866,11 +9448,9 @@ app.post('/api/call/cancel', auth, async (req, res) => {
       }).eq('call_id', callId).eq('caller_id', String(req.user.id));
       if (fallbackUpdate.error) throw fallbackUpdate.error;
       await notifyCallPeer(callId, req.user.id, { type: 'call_ended', callId, reason: 'cancelled', ts: Date.now() });
-      await sendCallOutcomePush(callId, 'cancelled');
       return res.json({ ok: true, idempotent: false });
     }
     await notifyCallPeer(callId, req.user.id, { type: 'call_ended', callId, reason: 'cancelled', ts: Date.now() });
-    await sendCallOutcomePush(callId, 'cancelled');
     res.json({ ok: true, idempotent: data && data.idempotent ? true : false });
   } catch (e) {
     console.error('[call/cancel]', e.message);
@@ -12955,197 +9535,16 @@ app.get('/api/call/incoming/:userId', auth, async (req, res) => {
   }
 });
 
-// ════════════════════════════════════════════════════════════════════
-// LLAMADAS GRUPALES — mesh WebRTC (hasta 9) con senalizacion por REST
-// ════════════════════════════════════════════════════════════════════
-// `group-call.tsx` y `useSFUGroupCall` ya existian en la app y pedian estas
-// seis rutas; el servidor no las tenia, asi que la pantalla nunca llegaba a
-// conectar. La app arma el roomId como `group_<chatId>_<Date.now()>`, distinto
-// en cada arranque: se normaliza a `group_<chatId>` para que todos los del
-// grupo caigan en la misma sala sin tocar la app ya instalada.
-const salasLlamada = crearSalasDeLlamada();
-
-const salaDeLlamada = (roomId) => {
-  const m = /^group_([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12})(?:_\d+)?$/
-    .exec(String(roomId || ''));
-  return m ? { sala: `group_${m[1]}`, chatId: m[1] } : null;
-};
-
-// Cada cliente solo reconoce el roomId con el que arranco, asi que el aviso
-// se emite uno a uno con el suyo, no con el canonico.
-const avisarSala = (sala, excepto, payload) => {
-  for (const m of salasLlamada.miembros(sala)) {
-    if (String(m.userId) === String(excepto)) continue;
-    emitToUser(m.userId, { ...payload, roomId: m.roomIdCrudo });
-  }
-};
-
-app.post('/api/call/room/:roomId/join', auth, async (req, res) => {
-  try {
-    const ref = salaDeLlamada(req.params.roomId);
-    if (!ref) return res.status(400).json({ error: 'ROOM_INVALIDO', message: 'Sala de llamada invalida' });
-
-    const mia = await participacionEnChat(ref.chatId, req.user.id);
-    if (!mia) return res.status(403).json({ error: 'FORBIDDEN', message: 'No perteneces a este grupo' });
-
-    let nombre = String(req.body?.name || '').trim();
-    const avatar = String(req.body?.avatar || '');
-    if (!nombre) {
-      const { data: u } = await supabase.from('users').select('full_name').eq('id', req.user.id).maybeSingle();
-      nombre = u?.full_name || 'Usuario';
-    }
-
-    const r = salasLlamada.unirse(ref.sala, req.user.id, {
-      name: nombre,
-      avatar,
-      callType: req.body?.callType,
-      roomIdCrudo: req.params.roomId,
-    });
-    if (!r.ok) {
-      return res.status(409).json({ error: r.error, message: 'La llamada ya esta completa' });
-    }
-
-    // Quien ya estaba solo se entera; las offers las envia el recien llegado.
-    avisarSala(ref.sala, req.user.id, {
-      type: 'group_call_participant_joined',
-      chatId: ref.chatId,
-      userId: String(req.user.id),
-      name: nombre,
-      avatar,
-    });
-
-    console.log(`[call/room] ${ref.sala} entra ${req.user.id} (${r.participants.length + 1}/${MAX_LLAMADA_GRUPAL})`);
-    res.json({ roomId: ref.sala, chatId: ref.chatId, participants: r.participants, max: MAX_LLAMADA_GRUPAL });
-  } catch (e) {
-    console.error('[call/room/join]', e.message);
-    res.status(500).json({ error: 'Error al entrar en la llamada' });
-  }
-});
-
-const rutaSenalSala = (tipo) => async (req, res) => {
-  try {
-    const ref = salaDeLlamada(req.params.roomId);
-    if (!ref) return res.status(400).json({ error: 'ROOM_INVALIDO', message: 'Sala de llamada invalida' });
-
-    const destino = String(req.body?.toUserId || '');
-    const dato = tipo === 'ice' ? req.body?.candidate : req.body?.sdp;
-    const ok = salasLlamada.senal(ref.sala, req.user.id, tipo, destino,
-      tipo === 'ice' ? { candidate: dato } : { sdp: dato });
-    if (!ok) return res.status(409).json({ error: 'SIN_DESTINO', message: 'El destinatario ya no esta en la llamada' });
-
-    salasLlamada.tocar(ref.sala, req.user.id);
-    // Adelanto por SSE; el sondeo de 800 ms sigue siendo la red de seguridad.
-    const m = salasLlamada.miembros(ref.sala).find(x => String(x.userId) === destino);
-    if (m) {
-      emitToUser(destino, {
-        type: 'group_call_signal',
-        roomId: m.roomIdCrudo,
-        from: String(req.user.id),
-        signalType: tipo,
-        ...(tipo === 'ice' ? { candidate: dato } : { sdp: dato }),
-      });
-    }
-    res.json({ ok: true });
-  } catch (e) {
-    console.error(`[call/room/${tipo}]`, e.message);
-    res.status(500).json({ error: 'Error enviando la senal' });
-  }
-};
-
-app.post('/api/call/room/:roomId/offer', auth, rutaSenalSala('offer'));
-app.post('/api/call/room/:roomId/answer', auth, rutaSenalSala('answer'));
-app.post('/api/call/room/:roomId/ice', auth, rutaSenalSala('ice'));
-
-app.get('/api/call/room/:roomId/signals', auth, (req, res) => {
-  const ref = salaDeLlamada(req.params.roomId);
-  if (!ref) return res.status(400).json({ error: 'ROOM_INVALIDO', message: 'Sala de llamada invalida' });
-  // El sondeo cada 800 ms es tambien la senal de vida que renueva el TTL.
-  salasLlamada.tocar(ref.sala, req.user.id);
-  res.json(salasLlamada.pendientes(ref.sala, req.user.id));
-});
-
-app.delete('/api/call/room/:roomId/leave', auth, (req, res) => {
-  const ref = salaDeLlamada(req.params.roomId);
-  if (!ref) return res.status(400).json({ error: 'ROOM_INVALIDO', message: 'Sala de llamada invalida' });
-  const r = salasLlamada.salir(ref.sala, req.user.id);
-  if (r.ok) {
-    avisarSala(ref.sala, req.user.id, {
-      type: 'group_call_participant_left',
-      chatId: ref.chatId,
-      userId: String(req.user.id),
-    });
-  }
-  res.json({ ok: true, left: r.ok, remaining: r.otros.length });
-});
-
-// Aviso al resto del grupo de que hay llamada en curso. La app lo llama al
-// entrar en la sala; sin esto solo se enteraba quien pulsara llamar a la vez.
-app.post('/api/call/room/:roomId/invite', auth, async (req, res) => {
-  try {
-    const ref = salaDeLlamada(req.params.roomId);
-    if (!ref) return res.status(400).json({ error: 'ROOM_INVALIDO', message: 'Sala de llamada invalida' });
-
-    const dentro = salasLlamada.miembros(ref.sala).map(m => String(m.userId));
-    if (!dentro.includes(String(req.user.id))) {
-      return res.status(409).json({ error: 'NO_ESTAS_EN_LA_SALA', message: 'Entra en la llamada antes de invitar' });
-    }
-
-    const { data: partes } = await supabase
-      .from('chat_participants').select('user_id').eq('chat_id', ref.chatId);
-    const destinos = [...new Set((partes || []).map(p => String(p.user_id)))]
-      .filter(id => !dentro.includes(id));
-
-    const callType = req.body?.callType === 'video' ? 'video' : 'audio';
-    const nombre = String(req.body?.name || '').trim() || 'Alguien';
-    for (const id of destinos) {
-      emitToUser(id, {
-        type: 'group_call_invited',
-        roomId: ref.sala,
-        chatId: ref.chatId,
-        fromUserId: String(req.user.id),
-        name: nombre,
-        callType,
-      });
-      // Si tiene la app cerrada, el aviso llega como notificacion normal.
-      sendPushToUser(id, {
-        title: `${nombre} · ${callType === 'video' ? 'videollamada grupal' : 'llamada de grupo'}`,
-        body: 'Toca para unirte',
-        notificationType: 'group_call_invited',
-        roomId: ref.sala,
-        chatId: ref.chatId,
-        callType,
-      }).catch(() => {});
-    }
-    res.json({ ok: true, invited: destinos.length, roomId: ref.sala });
-  } catch (e) {
-    console.error('[call/room/invite]', e.message);
-    res.status(500).json({ error: 'Error invitando al grupo' });
-  }
-});
-
-setInterval(() => salasLlamada.barrer(), 60000).unref?.();
-
-// Limpieza periódica usando RPC expire_stale_calls.
-// Cada 60 s (antes 300) para que «Llamada perdida» salga poco después del
-// timbre y no cinco minutos tarde: la RPC es un UPDATE barato.
+// Limpieza periódica usando RPC expire_stale_calls
 setInterval(async () => {
   try {
-    const { data: expiring } = await supabase.from('call_sessions')
-      .select('call_id')
-      .in('status', ['ringing', 'connecting'])
-      .eq('ended', false)
-      .lt('expires_at', new Date().toISOString())
-      .limit(50);
     await supabase.rpc('expire_stale_calls');
-    for (const s of (expiring || [])) {
-      await sendCallOutcomePush(s.call_id, 'missed');
-    }
     const cutoff = new Date(Date.now() - 30 * 60 * 1000).toISOString();
     await supabase.from('call_sessions').delete()
       .in('status', ['ended','rejected','missed','failed'])
       .lt('ended_at', cutoff);
   } catch (e) { console.warn('[cleanup]', e.message); }
-}, 60000);
+}, 300000);
 // ─────────────────────────────────────────────────────────────────────────────
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -13491,8 +9890,8 @@ const getFirebaseMessaging = () => {
     if (!admin.apps.length) admin.initializeApp({ credential: admin.credential.cert(JSON.parse(raw)) });
     firebaseMessaging = admin.messaging();
     return firebaseMessaging;
-  } catch (e) {
-    console.warn('[Push FCM] No se pudo inicializar Firebase:', e.message);
+  } catch {
+    console.warn('[Push FCM] No se pudo inicializar Firebase');
     return null;
   }
 };
@@ -13501,9 +9900,6 @@ const getFirebaseMessaging = () => {
 const sendPushToUser = async (userId, payload) => {
   try {
     const isCall = payload.notificationType === 'incoming_call';
-    // Resultado de llamada (perdida/saliente): no lleva badge ni el tono de
-    // mensaje, pero sí extensión para que salga con avatar y foto.
-    const isCallSummary = payload.notificationType === 'call_summary';
 
     // ── Web Push (navegador/PWA) ──────────────────────────────────────────
     const { data: subs } = await supabase
@@ -13534,38 +9930,22 @@ const sendPushToUser = async (userId, payload) => {
       );
     }
 
-    // ── Tokens nativos registrados por la app ─────────────────────────────
+    // ── Expo Push (app movil nativa — funciona con telefono hibernado) ────
     const { data: expoSubs, error: tokenError } = await supabase
       .from('expo_push_tokens')
-      // Las instalaciones antiguas no tienen token_type/is_active/device_id.
-      // Filtrar por esas columnas en SQL las excluía de toda entrega.
-      .select('token, token_type, device_id, is_active, platform')
-      .eq('user_id', userId);
+      .select('token, token_type, device_id')
+      .eq('user_id', userId)
+      .in('token_type', ['expo', 'fcm', 'apns'])
+      .neq('is_active', false);
+
     if (tokenError) throw tokenError;
-
-    const subscriptions = [...new Map((expoSubs || [])
-      .filter(sub => sub?.token && sub.is_active !== false)
-      .map(sub => [String(sub.token), sub])).values()];
-    const isHexToken = token => /^[0-9a-f]{64}$/i.test(String(token || ''));
-    const isFcmSubscription = sub => {
-      const token = String(sub.token);
-      return !isExpoPushToken(token) && !isHexToken(token) && String(sub.token_type || '').toLowerCase() !== 'voip';
-    };
-    // Sin device_id no se puede distinguir una instalación antigua de otra.
-    // Se agrupan conservadoramente para no duplicar timbres durante la migración.
-    const deviceKey = sub => sub.device_id ? String(sub.device_id) : 'legacy';
-    const fcmSubscriptions = subscriptions.filter(isFcmSubscription);
-    const androidFcmDevices = new Set(fcmSubscriptions.map(deviceKey));
-    const expoTokens = subscriptions
-      .filter(sub => isExpoPushToken(String(sub.token)) && !((isCall || isCallSummary) && androidFcmDevices.has(deviceKey(sub))))
-      .map(sub => String(sub.token));
-    const attemptedExpoTokens = new Set();
+    const subscriptions = [...new Map((expoSubs || []).map(sub => [sub.token, sub])).values()];
+    const expoTokens = subscriptions.map(sub => sub.token).filter(isExpoPushToken);
     const deliveredDevices = new Set();
-    const delivered = { expo: 0, apns: 0, fcm: 0 };
 
-    const buildExpoMessage = token => ({
-      to: token,
-      ...(!isCallSummary ? {
+    if (expoTokens.length > 0) {
+      const expoMessages = expoTokens.map(token => ({
+        to: token,
         title: payload.title || 'EGChat',
         body: payload.body || (isCall ? 'Llamada entrante' : 'Nuevo mensaje'),
         // El nombre debe coincidir con el archivo que la app instala en
@@ -13573,54 +9953,57 @@ const sendPushToUser = async (userId, payload) => {
         sound: isCall ? 'default' : 'egchat-message.wav',
         badge: isCall ? 0 : Number(payload.badge ?? 1),
         channelId: isCall ? 'egchat-calls-v2' : 'egchat-messages',
-      } : {}),
-      // En iOS el channelId no existe: la categoría con acciones (Aceptar /
-      // Rechazar) se registra desde la app con setNotificationCategoryAsync.
-      ...(isCall ? { categoryIdentifier: 'EGCHAT_CALL' } : {}),
-      priority: isCall || isCallSummary ? 'high' : 'normal',
-      // Campo EXACTO que acepta la API REST de Expo (no "_mutableContent"):
-      // exp.host lo traduce a aps["mutable-content"]=1 y hace que iOS lance
-      // la Notification Service Extension, donde se descarga y pega la foto.
-      // El "mutable-content" de dentro de `data` NO sirve: cae en el diccionario
-      // data, no en aps, y la extensión nunca corre. En llamadas no se activa
-      // para no interferir con CallKit.
-      ...(!isCall && !isCallSummary ? { mutableContent: true } : {}),
-      data: {
-        ...payload,
-        'mutable-content': 1,
-        // Asegurar que notificationType siempre está presente para que el cliente
-        // pueda distinguir mensajes de llamadas
-        notificationType: payload.notificationType || 'message',
-        imageUrl: payload.imageUrl || payload.callerAvatar || payload.icon || '',
-        senderName: payload.senderName || payload.callerName || '',
-        senderAvatar: payload.senderAvatar || payload.callerAvatar || payload.icon || '',
-        messageType: payload.messageType || 'text',
-        chatId: payload.chatId || '',
-        // Llamadas: incluir el offer en el push para que el callee
-        // no tenga que esperar a Render al despertar
-        ...(isCall && payload.offer ? { offer: payload.offer } : {}),
-        ...(isCall ? {
-          callId: payload.callId || '',
-          callerId: payload.callerId || '',
-          callerName: payload.callerName || '',
-          callType: payload.callType || 'audio',
-        } : {}),
-      },
-      // richContent es un campo de web-push (PWA), Expo lo ignora en nativo;
-      // la foto nativa la pone la extensión gracias a mutableContent arriba.
-      // Se mantiene solo para la PWA.
-      ...(!isCall && !isCallSummary && (payload.callerAvatar || payload.senderAvatar || payload.imageUrl || (typeof payload.icon === 'string' && /^https?:\/\//.test(payload.icon)))
-        ? { richContent: { image: payload.callerAvatar || payload.senderAvatar || payload.imageUrl || payload.icon } }
-        : {}),
-      // Llamadas: TTL de 120s
-      ...(isCall || isCallSummary ? { ttl: 120, expiration: Math.floor(Date.now() / 1000) + 120 } : {}),
-    });
+        // En iOS el channelId no existe: la categoría con acciones (Aceptar /
+        // Rechazar en llamadas, Responder / Marcar leído en mensajes) se
+        // registra desde la app con setNotificationCategoryAsync.
+        categoryIdentifier: isCall ? 'EGCHAT_CALL' : 'EGCHAT_MESSAGE',
+        priority: isCall ? 'high' : 'normal',
+        // Campo EXACTO que acepta la API REST de Expo (no "_mutableContent"):
+        // exp.host lo traduce a aps["mutable-content"]=1 y hace que iOS lance
+        // la Notification Service Extension, donde se descarga y pega la foto.
+        // El "mutable-content" de dentro de `data` NO sirve: cae en el diccionario
+        // data, no en aps, y la extensión nunca corre. En llamadas no se activa
+        // para no interferir con CallKit.
+        ...(!isCall ? { mutableContent: true } : {}),
+        data: {
+          ...payload,
+          'mutable-content': 1,
+          // Asegurar que notificationType siempre está presente para que el cliente
+          // pueda distinguir mensajes de llamadas
+          notificationType: payload.notificationType || 'message',
+          imageUrl: payload.imageUrl || payload.callerAvatar || payload.icon || '',
+          senderName: payload.senderName || payload.callerName || '',
+          senderAvatar: payload.senderAvatar || payload.callerAvatar || payload.icon || '',
+          messageType: payload.messageType || 'text',
+          chatId: payload.chatId || '',
+          // No adjuntar la oferta SDP al push. Una oferta de vídeo suele
+          // superar el límite de FCM/APNs/Expo y el proveedor descarta por
+          // completo el aviso (la llamada solo aparece cuando ya se cuelga).
+          // Al aceptar, CallManager recupera la oferta desde /api/call/:id.
+          ...(isCall ? {
+            callId: payload.callId || '',
+            callerId: payload.callerId || '',
+            callerName: payload.callerName || '',
+            callType: payload.callType || 'audio',
+          } : {}),
+        },
+        // richContent es un campo de web-push (PWA), Expo lo ignora en nativo;
+        // la foto nativa la pone la extensión gracias a mutableContent arriba.
+        // Se mantiene solo para la PWA.
+        ...(!isCall && (payload.callerAvatar || payload.senderAvatar || payload.imageUrl || (typeof payload.icon === 'string' && /^https?:\/\//.test(payload.icon)))
+          ? { richContent: { image: payload.callerAvatar || payload.senderAvatar || payload.imageUrl || payload.icon } }
+          : {}),
+        // Llamadas: TTL de 120s
+        ...(isCall ? { ttl: 120, expiration: Math.floor(Date.now() / 1000) + 120 } : {}),
+      }));
 
-    const sendExpoTokens = async tokens => {
-      const pendingTokens = [...new Set(tokens)].filter(token => !attemptedExpoTokens.has(token));
-      for (const token of pendingTokens) {
-        attemptedExpoTokens.add(token);
-        const batch = [buildExpoMessage(token)];
+      // Expo no admite en la misma petición tokens de distintos experience IDs.
+      // Durante la migración de EGCHAT quedaron tokens de proyectos previos, y
+      // al agruparlos se rechazaba *todo* el lote, incluso el token correcto.
+      // Se mandan por separado: Expo identifica cada proyecto y los tokens
+      // inválidos ya no impiden que el resto reciba su aviso.
+      for (const message of expoMessages) {
+        const batch = [message];
         try {
           const expoRes = await fetch('https://exp.host/--/api/v2/push/send', {
             method: 'POST',
@@ -13640,12 +10023,12 @@ const sendPushToUser = async (userId, payload) => {
             console.warn(`[Push Expo] user=${userId} exp.host rechazó el lote:`, JSON.stringify(result.errors).slice(0, 400));
           }
           if (result.data) {
-            const tickets = result.data.map((r, idx) => ({ r, token: batch[idx].to }));
+            const tickets = result.data
+              .map((r, idx) => ({ r, token: batch[idx].to }));
             for (const { r, token } of tickets) {
-              const subscription = subscriptions.find(sub => String(sub.token) === token);
-              if (r.status === 'ok' && subscription) deliveredDevices.add(deviceKey(subscription));
+              const deviceId = subscriptions.find(sub => sub.token === token)?.device_id;
+              if (r.status === 'ok' && deviceId) deliveredDevices.add(deviceId);
             }
-            delivered.expo += tickets.filter(({ r }) => r.status === 'ok').length;
             const invalid = tickets
               .filter(({ r }) => r.status === 'error' && r.details?.error === 'DeviceNotRegistered');
             if (invalid.length > 0) {
@@ -13665,26 +10048,10 @@ const sendPushToUser = async (userId, payload) => {
           console.warn('Expo push error:', expoErr.message);
         }
       }
-    };
+    }
 
-    await sendExpoTokens(expoTokens);
-
-    const nativeSubs = subscriptions.filter(sub => {
-      const token = String(sub.token);
-      return !isExpoPushToken(token) && !deliveredDevices.has(deviceKey(sub));
-    });
-    const apnsTokens = [...new Set(nativeSubs
-      .filter(sub => isHexToken(sub.token) && String(sub.token_type || '').toLowerCase() !== 'voip')
-      .map(sub => String(sub.token)))];
-    const fcmSubs = nativeSubs.filter(isFcmSubscription);
-    const sendExpoFallback = async failedSubscriptions => {
-      if ((!isCall && !isCallSummary) || failedSubscriptions.length === 0) return;
-      const failedDevices = new Set(failedSubscriptions.map(deviceKey));
-      const fallbackTokens = subscriptions
-        .filter(sub => isExpoPushToken(String(sub.token)) && failedDevices.has(deviceKey(sub)))
-        .map(sub => String(sub.token));
-      await sendExpoTokens(fallbackTokens);
-    };
+    const nativeSubs = subscriptions.filter(sub => !isExpoPushToken(sub.token) &&
+      !(sub.device_id && deliveredDevices.has(sub.device_id)));
     const data = {
       ...payload,
       notificationType: payload.notificationType || 'message',
@@ -13693,107 +10060,60 @@ const sendPushToUser = async (userId, payload) => {
       messageType: payload.messageType || 'text',
       chatId: payload.chatId || '',
     };
-
-    // ── APNs directo (tokens de dispositivo 64 hex de iOS) ────────────────
-    // `apns-push-type: alert` + prioridad 10 es lo que hace que el aviso salga
-    // con la pantalla bloqueada sin esperar a que iOS agrupe pushes diferibles.
-    if (apnsTokens.length > 0) {
+    // FCM data-only admite como máximo 4 KB. En vídeo el SDP con candidatos
+    // casi siempre excede ese tamaño; omitirlo mantiene la push entregable y
+    // el cliente lo obtiene de la sesión persistida antes de crear el answer.
+    if (isCall) delete data.offer;
+    const apnsSubs = nativeSubs.filter(sub => /^[a-f0-9]{64}$/i.test(sub.token));
+    if (apnsSubs.length) {
       const apnsJwt = getApnsVoipJwt();
-      if (!apnsJwt) {
-        console.warn(`[Push APNs] user=${userId}: ${apnsTokens.length} token(s) iOS pero faltan APNS_KEY_P8/APNS_KEY_ID/APNS_TEAM_ID`);
-      } else {
-        const alertPayload = {
+      if (!apnsJwt) console.warn('[Push APNs] Sin credenciales para entregar alertas');
+      else {
+        const apnsPayload = {
+          ...data,
           aps: {
-            alert: {
-              title: payload.title || 'EGChat',
-              body:  payload.body  || (isCall ? 'Llamada entrante' : 'Nuevo mensaje'),
-            },
-            sound: (isCall || isCallSummary) ? 'default' : 'egchat-message.wav',
-            ...((isCall || isCallSummary) ? { badge: 0 } : { badge: Number(payload.badge ?? 1) }),
-            ...(isCall ? { 'interruption-level': 'time-sensitive' } : { 'mutable-content': 1 }),
+            alert: { title: payload.title || 'EGChat', body: payload.body || (isCall ? 'Llamada entrante' : 'Nuevo mensaje') },
+            sound: isCall ? 'default' : 'egchat-message.wav',
+            badge: isCall ? 0 : Number(payload.badge ?? 1),
             category: isCall ? 'EGCHAT_CALL' : 'EGCHAT_MESSAGE',
+            ...(!isCall ? { 'mutable-content': 1 } : {}),
           },
-          notificationType: payload.notificationType || (isCall ? 'incoming_call' : 'message'),
-          title:        payload.title || '',
-          body:         payload.body || '',
-          senderName:   payload.senderName || payload.callerName || '',
-          senderId:     String(payload.senderId || payload.callerId || ''),
-          senderAvatar: payload.senderAvatar || payload.callerAvatar || '',
-          messageType:  payload.messageType || 'text',
-          chatId:       payload.chatId || '',
-          callId:       payload.callId || '',
-          callType:     payload.callType || '',
-          imageUrl:     payload.imageUrl || '',
         };
-        const results = await Promise.all(apnsTokens.map(token => sendApnsVoip(token, apnsJwt, alertPayload, {
-          pushType:  'alert',
-          priority:  '10',
-          ttlSeconds: isCall ? 120 : 86400,
-        })));
-        delivered.apns += results.filter(r => r.ok).length;
-        const dead = results
-          .map((r, i) => ({ r, token: apnsTokens[i] }))
-          .filter(({ r }) => ['BadDeviceToken', 'Unregistered', 'DeviceTokenNotForTopic'].includes(String(r.reason)));
-        if (dead.length > 0) {
-          await Promise.allSettled(
-            dead.map(({ token }) => supabase.from('expo_push_tokens').delete().eq('token', token))
-          );
-        }
-        const failed = results.filter(r => !r.ok)
-          .map(r => r.reason).filter(r => !['BadDeviceToken', 'Unregistered', 'DeviceTokenNotForTopic'].includes(String(r)));
-        if (failed.length > 0) {
-          console.warn(`[Push APNs] user=${userId}: ${failed.length}/${apnsTokens.length} fallaron: ${[...new Set(failed)].join(' | ')}`);
-        }
+        if (Buffer.byteLength(JSON.stringify(apnsPayload)) > 4096 && isCall) delete apnsPayload.offer;
+        await Promise.allSettled(apnsSubs.map(async sub => {
+          const result = await sendApnsVoip(sub.token, apnsJwt, apnsPayload, 'alert');
+          if (!result.ok) console.warn(`[Push APNs] user=${userId} error=${result.reason}`);
+        }));
       }
     }
-
-    // ── FCM directo (Android) ─────────────────────────────────────────────
-    // El token FCM directo no pasa por exp.host. Sin este transporte quedaba
-    // registrado en la base, pero el servidor nunca lo utilizaba.
-    if (fcmSubs.length > 0) {
+    const fcmSubs = nativeSubs.filter(sub => sub.token_type === 'fcm' && !/^[a-f0-9]{64}$/i.test(sub.token));
+    if (fcmSubs.length) {
       const messaging = getFirebaseMessaging();
-      if (!messaging) {
-        console.warn(`[Push FCM] user=${userId}: ${fcmSubs.length} token(s) sin credenciales Firebase`);
-        await sendExpoFallback(fcmSubs);
-      } else {
+      if (!messaging) console.warn('[Push FCM] Sin credenciales para entregar notificaciones');
+      else {
         const fcmData = Object.fromEntries(Object.entries(data)
           .filter(([, value]) => value !== undefined && value !== null)
           .map(([key, value]) => [key, typeof value === 'string' ? value : JSON.stringify(value)]));
-        const results = await Promise.all(fcmSubs.map(async sub => {
+        await Promise.allSettled(fcmSubs.map(async sub => {
           try {
-            const messageId = await messaging.send({
-              token: String(sub.token),
+            await messaging.send({
+              token: sub.token,
               data: fcmData,
-              // Las llamadas y su resumen son data-only: el servicio nativo
-              // abre la pantalla completa o cancela el aviso ongoing.
-              ...(!isCall && !isCallSummary ? { notification: { title: payload.title || 'EGChat', body: payload.body || 'Nuevo mensaje' } } : {}),
+              ...(!isCall ? { notification: { title: payload.title || 'EGChat', body: payload.body || 'Nuevo mensaje' } } : {}),
               android: {
                 priority: 'high',
-                ttl: isCall || isCallSummary ? 120000 : 86400000,
-                ...(!isCall && !isCallSummary ? { notification: { channelId: 'egchat-messages', sound: 'notification', icon: 'notification_icon' } } : {}),
+                ttl: isCall ? 120000 : 86400000,
+                ...(!isCall ? { notification: { channelId: 'egchat-messages', sound: 'notification', icon: 'notification_icon' } } : {}),
               },
             });
-            return { ok: true, sub, token: String(sub.token), messageId };
           } catch (error) {
-            return { ok: false, sub, token: String(sub.token), code: error.code || error.message || 'send_failed' };
+            console.warn(`[Push FCM] user=${userId} error=${error.code || 'send_failed'}`);
           }
         }));
-        delivered.fcm += results.filter(result => result.ok).length;
-        await sendExpoFallback(results.filter(result => !result.ok).map(result => result.sub));
-        const dead = results.filter(result => ['messaging/registration-token-not-registered', 'messaging/invalid-registration-token'].includes(result.code));
-        if (dead.length) {
-          await Promise.allSettled(dead.map(result => supabase.from('expo_push_tokens').delete().eq('token', result.token)));
-        }
-        results.filter(result => !result.ok && !dead.includes(result)).forEach(result => {
-          console.warn(`[Push FCM] user=${userId} error=${result.code}`);
-        });
       }
     }
-
-    return { ...delivered, expoTokens: attemptedExpoTokens.size, apnsTokens: apnsTokens.length, fcmTokens: fcmSubs.length };
   } catch (e) {
     console.error('sendPushToUser error:', e.message);
-    return { error: e.message };
   }
 };
 
@@ -13809,24 +10129,17 @@ app.post('/api/push/register-expo-token', auth, async (req, res) => {
     if (typeof token !== 'string' || token.length < 10 || token.length > 500) {
       return res.status(400).json({ message: 'Token inválido' });
     }
-
-    // Determinar tipo de token automáticamente si no se especifica
+    const deviceId = req.body.deviceId;
+    if (deviceId != null && (typeof deviceId !== 'string' || deviceId.length > 200)) {
+      return res.status(400).json({ message: 'Dispositivo inválido' });
+    }
     const isExpoToken = isExpoPushToken(token);
     const isHexAPNs = token.length === 64 && /^[0-9a-f]+$/i.test(token);
-    const type = tokenType || (isExpoToken ? 'expo' : isHexAPNs ? 'apns' : 'fcm');
-    const removeSupersededDeviceToken = async () => {
-      if (!req.body.deviceId) return;
-      const { error } = await supabase
-        .from('expo_push_tokens')
-        .delete()
-        .eq('user_id', req.user.id)
-        .eq('device_id', req.body.deviceId)
-        .eq('token_type', type)
-        .neq('token', token);
-      if (error) throw error;
-    };
-    // Tokens APNs nativos: guardar en DB pero no enviar directo a APNs.
-    // El ExponentPushToken iOS usa APNs via Expo internamente (correcto).
+    const type = isExpoToken ? 'expo' : tokenType || (isHexAPNs ? 'apns' : 'fcm');
+    if (!['expo', 'apns', 'fcm', 'voip'].includes(type) ||
+        (type === 'expo' && !isExpoToken) || (type === 'apns' && !isHexAPNs)) {
+      return res.status(400).json({ message: 'Tipo de token inválido' });
+    }
     console.log(`[Push] Registrando token tipo=${type} platform=${platform||'unknown'} user=${req.user.id}`);
 
     // Intentar via Edge Function primero (tiene soporte completo de tipos)
@@ -13850,25 +10163,49 @@ app.post('/api/push/register-expo-token', auth, async (req, res) => {
           }),
         });
         if (edgeRes.ok) {
-          await removeSupersededDeviceToken();
+          // Aunque la Edge Function guardó el token nuevo, limpiar aquí los
+          // tokens Expo viejos del mismo usuario (de proyectos anteriores).
+          // Expo rechaza lotes con tokens de distintos experience IDs, así que
+          // un usuario no debe tener más de un token Expo activo a la vez.
+          if (type === 'expo') {
+            await supabase
+              .from('expo_push_tokens')
+              .delete()
+              .eq('user_id', req.user.id)
+              .eq('token_type', 'expo')
+              .neq('token', token);
+          }
           return res.json({ message: 'Token registrado', tokenType: type });
         }
       } catch (edgeErr) {
         console.warn('[push/register] Edge Function falló, usando fallback:', edgeErr.message);
       }
     }
+
+    // Si el token es Expo, borrar todos los tokens Expo anteriores del mismo
+    // usuario antes de guardar el nuevo. Expo no admite en un mismo lote tokens
+    // de distintos experience IDs; al migrar de proyecto quedaron tokens viejos
+    // que hacían fallar el lote entero con PUSH_TOO_MANY_EXPERIENCE_IDS.
+    if (type === 'expo') {
+      await supabase
+        .from('expo_push_tokens')
+        .delete()
+        .eq('user_id', req.user.id)
+        .eq('token_type', 'expo')
+        .neq('token', token);
+    }
+
     // Fallback: upsert directo en Supabase (compatibilidad hacia atrás)
-    const { error: saveError } = await supabase.from('expo_push_tokens').upsert({
+    const { error } = await supabase.from('expo_push_tokens').upsert({
       user_id:    req.user.id,
       token,
       token_type: type,
       platform:   platform || 'android',
-      device_id:  req.body.deviceId || null,
+      ...(deviceId ? { device_id: deviceId } : {}),
       is_active:  true,
       updated_at: new Date().toISOString(),
     }, { onConflict: 'token' });
-    if (saveError) throw saveError;
-    await removeSupersededDeviceToken();
+    if (error) throw error;
 
     res.json({ message: 'Token registrado', tokenType: type });
   } catch (e) {
@@ -13917,7 +10254,6 @@ app.get('/api/push/voip-status', auth, async (req, res) => {
 
     res.json({
       apnsConfigured:   !!(process.env.APNS_KEY_P8 && process.env.APNS_KEY_ID && process.env.APNS_TEAM_ID),
-      fcmConfigured:    !!(process.env.FIREBASE_SERVICE_ACCOUNT_JSON || process.env.FIREBASE_SERVICE_ACCOUNT),
       signalEnabled:    process.env.VOIP_SIGNAL_ENABLED === '1',
       apnsEnv:          process.env.APNS_ENV || 'production',
       apnsBundle:       process.env.APNS_BUNDLE_ID || 'com.jallzstores.egchat',
@@ -13985,8 +10321,8 @@ app.get('/api/push/check/:phone', async (req, res) => {
   }
   try {
     const phone = decodeURIComponent(req.params.phone);
-    const { user, ambiguous } = await findAuthUserByPhone(phone, 'id, full_name, phone');
-    if (!user) return res.status(404).json({ message: ambiguous ? AMBIGUO_MENSAJE : 'Usuario no encontrado' });
+    const { data: user } = await supabase.from('users').select('id, full_name, phone').eq('phone', phone).single();
+    if (!user) return res.status(404).json({ message: 'Usuario no encontrado' });
     const { data: subs } = await supabase.from('push_subscriptions').select('id, endpoint, updated_at').eq('user_id', user.id);
     res.json({ user: { id: user.id, name: user.full_name, phone: user.phone }, subscriptions: (subs || []).length, details: (subs || []).map(s => ({ id: s.id, endpoint: s.endpoint.slice(0, 80) + '...', updated_at: s.updated_at })) });
   } catch (e) {
@@ -14002,8 +10338,8 @@ app.post('/api/push/send-test/:phone', async (req, res) => {
   }
   try {
     const phone = decodeURIComponent(req.params.phone);
-    const { user, ambiguous } = await findAuthUserByPhone(phone, 'id, full_name');
-    if (!user) return res.status(404).json({ message: ambiguous ? AMBIGUO_MENSAJE : 'Usuario no encontrado' });
+    const { data: user } = await supabase.from('users').select('id, full_name').eq('phone', phone).single();
+    if (!user) return res.status(404).json({ message: 'Usuario no encontrado' });
     const result = await sendPushToUser(user.id, {
       title: '🔔 EGChat — Prueba',
       body: `Hola ${user.full_name}, las notificaciones funcionan!`,
@@ -14020,25 +10356,12 @@ app.post('/api/push/send-test/:phone', async (req, res) => {
 // Ver cuántas suscripciones tiene el usuario actual
 app.get('/api/push/my-subscriptions', auth, async (req, res) => {
   try {
-    const [{ data: webData, error: webError }, { data: nativeData, error: nativeError }] = await Promise.all([
-      supabase.from('push_subscriptions')
-        .select('id, endpoint, created_at, updated_at')
-        .eq('user_id', req.user.id),
-      supabase.from('expo_push_tokens')
-        .select('token, token_type, platform, is_active, updated_at')
-        .eq('user_id', req.user.id),
-    ]);
-    if (webError || nativeError) return res.status(500).json({ message: webError?.message || nativeError?.message });
-    const native = (nativeData || []).filter(token => token.is_active !== false);
-    res.json({
-      web: (webData || []).length,
-      native: native.length,
-      total: (webData || []).length + native.length,
-      nativeTokens: native.map(token => ({
-        type: token.token_type || 'legacy', platform: token.platform || 'unknown',
-        token: `${String(token.token).slice(0, 18)}…`, updated_at: token.updated_at,
-      })),
-    });
+    const { data, error } = await supabase
+      .from('push_subscriptions')
+      .select('id, endpoint, created_at, updated_at')
+      .eq('user_id', req.user.id);
+    if (error) return res.status(500).json({ message: error.message });
+    res.json({ count: (data || []).length, subscriptions: (data || []).map(s => ({ id: s.id, endpoint: s.endpoint.slice(0, 60) + '...', updated_at: s.updated_at })) });
   } catch (e) {
     res.status(500).json({ message: e.message });
   }
@@ -14549,355 +10872,6 @@ if (require.main === module) {
     ws.on('error', handleLeave);
   });
 
-// ============================================================
-// MATRÍCULAS ESCOLARES
-// ============================================================
-
-// GET /api/schools/:id/courses — lista cursos con plazas
-app.get('/api/schools/:id/courses', async (req, res) => {
-  try {
-    const { id } = req.params;
-    const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
-    if (!UUID_RE.test(id)) return res.json([]);
-    const { academic_year } = req.query;
-    let query = supabase
-      .from('school_courses')
-      .select('id, name, level, academic_year, total_seats, available_seats, price_xaf, fee_xaf, active')
-      .eq('school_id', id)
-      .eq('active', true)
-      .order('level', { ascending: true })
-      .order('name', { ascending: true });
-    if (academic_year) query = query.eq('academic_year', academic_year);
-    const { data, error } = await query;
-    if (error) return res.status(500).json({ error: 'Error al obtener cursos', detail: error.message });
-    return res.json(data || []);
-  } catch (e) {
-    return res.status(500).json({ error: 'Error interno', detail: e.message });
-  }
-});
-
-// POST /api/enrollments — crea borrador de matrícula
-app.post('/api/enrollments', auth, async (req, res) => {
-  try {
-    const userId = req.user.id;
-    const { school_id, course_id, student_name, student_dob, student_gender,
-            student_photo_url, document_number, tutor_name, tutor_phone } = req.body;
-    if (!school_id || !course_id) return res.status(400).json({ error: 'school_id y course_id son obligatorios' });
-    // Verificar que el curso existe y tiene plazas
-    const { data: course, error: courseErr } = await supabase
-      .from('school_courses')
-      .select('id, available_seats, price_xaf, fee_xaf, active')
-      .eq('id', course_id)
-      .eq('school_id', school_id)
-      .single();
-    if (courseErr || !course) return res.status(404).json({ error: 'Curso no encontrado' });
-    if (!course.active) return res.status(400).json({ error: 'Curso no disponible' });
-    if (course.available_seats <= 0) return res.status(409).json({ error: 'Sin plazas disponibles', code: 'NO_SEATS' });
-    // Referencia de matrícula: MAT-<año>-<5 dígitos, con cero a la izquierda>
-    const yearNow = new Date().getFullYear();
-    const refDigits = String(Math.floor(Math.random() * 100000)).padStart(5, '0');
-    const enrollmentRef = `MAT-${yearNow}-${refDigits}`;
-    const { data: enrollment, error: insertErr } = await supabase
-      .from('enrollments')
-      .insert({
-        user_id: userId, school_id, course_id,
-        student_name, student_dob, student_gender,
-        student_photo_url, document_number,
-        tutor_name, tutor_phone,
-        status: 'pending',
-        enrollment_ref: enrollmentRef,
-      })
-      .select()
-      .single();
-    if (insertErr) return res.status(500).json({ error: 'Error al crear matrícula', detail: insertErr.message });
-    return res.status(201).json({ id: enrollment.id, enrollment_ref: enrollment.enrollment_ref, enrollment });
-  } catch (e) {
-    return res.status(500).json({ error: 'Error interno', detail: e.message });
-  }
-});
-
-// POST /api/enrollments/:id/documents — registra metadata de documento
-app.post('/api/enrollments/:id/documents', auth, async (req, res) => {
-  try {
-    const userId = req.user.id;
-    const { id } = req.params;
-    const { doc_type, file_url, required } = req.body;
-    if (!doc_type || !file_url) return res.status(400).json({ error: 'doc_type y file_url son obligatorios' });
-    // Verificar propiedad
-    const { data: enrollment, error: enrollErr } = await supabase
-      .from('enrollments')
-      .select('id, user_id')
-      .eq('id', id)
-      .eq('user_id', userId)
-      .single();
-    if (enrollErr || !enrollment) return res.status(404).json({ error: 'Matrícula no encontrada' });
-    const { data: doc, error: docErr } = await supabase
-      .from('enrollment_documents')
-      .insert({ enrollment_id: id, doc_type, file_url, required: required || false })
-      .select()
-      .single();
-    if (docErr) return res.status(500).json({ error: 'Error al registrar documento', detail: docErr.message });
-    return res.status(201).json(doc);
-  } catch (e) {
-    return res.status(500).json({ error: 'Error interno', detail: e.message });
-  }
-});
-
-// POST /api/enrollments/:id/upload — sube el fichero (JPG/PNG/PDF, máx 5 MB)
-// y devuelve la URL pública; el cliente la pasa luego a /documents.
-app.post('/api/enrollments/:id/upload', auth, async (req, res) => {
-  try {
-    const userId = req.user.id;
-    const { id } = req.params;
-    // Verificar propiedad antes de guardar nada
-    const { data: enrollment } = await supabase
-      .from('enrollments')
-      .select('id, user_id')
-      .eq('id', id)
-      .eq('user_id', userId)
-      .single();
-    if (!enrollment) return res.status(404).json({ error: 'Matrícula no encontrada' });
-    const contentType = String(req.headers['content-type'] || '');
-    if (!contentType.includes('multipart/form-data')) {
-      return res.status(400).json({ error: 'Se espera multipart/form-data con el campo file', code: 'MULTIPART_REQUIRED' });
-    }
-    const busboy = require('busboy');
-    const subida = await new Promise((resolve, reject) => {
-      const bb = busboy({ headers: req.headers, limits: { fileSize: 5 * 1024 * 1024 } });
-      let buffer = null;
-      let mime = 'image/jpeg';
-      let nombre = 'documento.jpg';
-      let visto = false;
-      bb.on('file', (_campo, stream, info) => {
-        visto = true;
-        mime = info.mimeType || mime;
-        nombre = info.filename || nombre;
-        const trozos = [];
-        stream.on('data', (t) => trozos.push(t));
-        stream.on('limit', () => reject(new Error('El archivo supera 5 MB')));
-        stream.on('end', () => { buffer = Buffer.concat(trozos); });
-      });
-      bb.on('filesLimit', () => reject(new Error('Solo se admite un archivo')));
-      bb.on('finish', () => {
-        if (!visto || !buffer || !buffer.length) return reject(new Error('No llegó ningún archivo'));
-        resolve({ buffer, mime, nombre });
-      });
-      bb.on('error', reject);
-      req.pipe(bb);
-    });
-    if (!/^(image\/(jpeg|png)|application\/pdf)$/i.test(subida.mime)) {
-      return res.status(400).json({ error: 'Solo JPG, PNG o PDF', code: 'INVALID_FILE_TYPE' });
-    }
-    const extension = (subida.nombre.match(/\.(png|jpe?g|pdf)$/i) || ['.jpg'])[0].toLowerCase();
-    const ruta = `enrollments/${userId}/${id}/doc_${Date.now()}${extension}`;
-    const { error: upErr } = await supabase.storage.from('chat-files').upload(ruta, subida.buffer, {
-      contentType: subida.mime, upsert: true,
-    });
-    if (upErr) return res.status(502).json({ error: upErr.message, code: 'UPLOAD_FAILED' });
-    const { data: urlData } = supabase.storage.from('chat-files').getPublicUrl(ruta);
-    res.json({ url: urlData.publicUrl, path: ruta });
-  } catch (e) {
-    return res.status(500).json({ error: 'Error interno', detail: e.message });
-  }
-});
-
-// POST /api/enrollments/photo — sube la foto del alumno antes de crear la
-// matrícula (JPG/PNG, máx 5 MB) y devuelve la URL pública.
-app.post('/api/enrollments/photo', auth, async (req, res) => {
-  try {
-    const userId = req.user.id;
-    const contentType = String(req.headers['content-type'] || '');
-    if (!contentType.includes('multipart/form-data')) {
-      return res.status(400).json({ error: 'Se espera multipart/form-data con el campo file', code: 'MULTIPART_REQUIRED' });
-    }
-    const busboy = require('busboy');
-    const subida = await new Promise((resolve, reject) => {
-      const bb = busboy({ headers: req.headers, limits: { fileSize: 5 * 1024 * 1024 } });
-      let buffer = null;
-      let mime = 'image/jpeg';
-      let visto = false;
-      bb.on('file', (_campo, stream, info) => {
-        visto = true;
-        mime = info.mimeType || mime;
-        const trozos = [];
-        stream.on('data', (t) => trozos.push(t));
-        stream.on('limit', () => reject(new Error('La imagen supera 5 MB')));
-        stream.on('end', () => { buffer = Buffer.concat(trozos); });
-      });
-      bb.on('filesLimit', () => reject(new Error('Solo se admite un archivo')));
-      bb.on('finish', () => {
-        if (!visto || !buffer || !buffer.length) return reject(new Error('No llegó ningún archivo'));
-        resolve({ buffer, mime });
-      });
-      bb.on('error', reject);
-      req.pipe(bb);
-    });
-    if (!/^image\/(jpeg|png)$/i.test(subida.mime)) {
-      return res.status(400).json({ error: 'Solo JPG o PNG', code: 'INVALID_FILE_TYPE' });
-    }
-    const extension = subida.mime.includes('png') ? '.png' : '.jpg';
-    const ruta = `enrollments/${userId}/photo_${Date.now()}${extension}`;
-    const { error: upErr } = await supabase.storage.from('chat-files').upload(ruta, subida.buffer, {
-      contentType: subida.mime, upsert: true,
-    });
-    if (upErr) return res.status(502).json({ error: upErr.message, code: 'UPLOAD_FAILED' });
-    const { data: urlData } = supabase.storage.from('chat-files').getPublicUrl(ruta);
-    res.json({ url: urlData.publicUrl, path: ruta });
-  } catch (e) {
-    res.status(400).json({ error: e.message, code: 'UPLOAD_FAILED' });
-  }
-});
-
-// GET /api/enrollments/user/list — matrículas del usuario (declarada antes de /:id para evitar colisión de rutas)
-app.get('/api/enrollments/user/list', auth, async (req, res) => {
-  try {
-    const userId = req.user.id;
-    const { data, error } = await supabase
-      .from('enrollments')
-      .select(`
-        id, school_id, course_id, student_name, status,
-        enrollment_ref, created_at, confirmed_at
-      `)
-      .eq('user_id', userId)
-      .order('created_at', { ascending: false });
-    if (error) return res.status(500).json({ error: 'Error al obtener matrículas', detail: error.message });
-    // Nombre y nivel del curso: sin FK declarada no se puede embeber en
-    // PostgREST, así que se resuelve con una segunda consulta.
-    const courseIds = [...new Set((data || []).map(e => e.course_id).filter(Boolean))];
-    let coursesById = {};
-    if (courseIds.length) {
-      const { data: courses } = await supabase
-        .from('school_courses')
-        .select('id, name, level')
-        .in('id', courseIds);
-      (courses || []).forEach(c => { coursesById[c.id] = c; });
-    }
-    return res.json((data || []).map(e => ({
-      ...e,
-      course_name: coursesById[e.course_id]?.name || null,
-      course_level: coursesById[e.course_id]?.level || null,
-    })));
-  } catch (e) {
-    return res.status(500).json({ error: 'Error interno', detail: e.message });
-  }
-});
-
-// POST /api/enrollments/:id/pay — confirma pago y descuenta plaza
-app.post('/api/enrollments/:id/pay', auth, async (req, res) => {
-  try {
-    const userId = req.user.id;
-    const { id } = req.params;
-    const { pin } = req.body;
-    // Verificar propiedad y estado
-    const { data: enrollment, error: enrollErr } = await supabase
-      .from('enrollments')
-      .select('id, user_id, school_id, course_id, status, enrollment_ref')
-      .eq('id', id)
-      .eq('user_id', userId)
-      .single();
-    if (enrollErr || !enrollment) return res.status(404).json({ error: 'Matrícula no encontrada' });
-    if (enrollment.status !== 'pending') return res.status(400).json({ error: 'Matrícula ya procesada', code: 'ALREADY_PROCESSED' });
-    const enrollRef = enrollment.enrollment_ref
-      || `MAT-${new Date().getFullYear()}-${String(Math.floor(Math.random() * 100000)).padStart(5, '0')}`;
-    // Verificar PIN
-    const pinCheck = await checkPinForOperation(userId, pin);
-    if (!pinCheck.ok) return pinErrorResponse(res, pinCheck.code);
-    // Verificar plazas (control de concurrencia)
-    const { data: course, error: courseErr } = await supabase
-      .from('school_courses')
-      .select('id, available_seats, price_xaf, fee_xaf, name')
-      .eq('id', enrollment.course_id)
-      .single();
-    if (courseErr || !course) return res.status(404).json({ error: 'Curso no encontrado' });
-    if (course.available_seats <= 0) return res.status(409).json({ error: 'Sin plazas disponibles', code: 'NO_SEATS' });
-    const price = roundAmount(Number(course.price_xaf || 0));
-    const fee = roundAmount(Number(course.fee_xaf || 0));
-    const totalAmount = roundAmount(price + fee);
-    // El monedero tiene que existir para poder debitar
-    const wallet = await ensureWallet(userId);
-    if (!wallet) return res.status(402).json({ error: 'INSUFFICIENT_FUNDS', message: 'Necesitas un monedero antes de matricular' });
-    // Asiento de tres patas (patrón CEMAC): el total sale del monedero,
-    // el precio queda obligado en SYS-SUSPENSE y la tasa es ingreso SYS-FEES.
-    const asiento = await ledgerPost({
-      userId,
-      operation: 'pago_servicio',
-      key: `SCHOOL-${enrollRef}`,
-      concept: `Matrícula escolar: ${course.name}`,
-      reference: enrollRef,
-      lines: [
-        { wallet_user_id: userId, entry_type: 'debit', amount: totalAmount },
-        { account: 'SYS-SUSPENSE', entry_type: 'credit', amount: price },
-        { account: 'SYS-FEES', entry_type: 'credit', amount: fee },
-      ],
-    });
-    if (!asiento.ok) {
-      if (asiento.code === 'INSUFFICIENT_BALANCE') {
-        return res.status(402).json({ error: 'INSUFFICIENT_FUNDS', message: 'Saldo insuficiente. Recarga tu monedero.' });
-      }
-      return transferErrorResponse(res, asiento.code);
-    }
-    // Descontar plaza (decremento atómico)
-    await supabase.rpc('decrement_school_seat', { p_course_id: enrollment.course_id });
-    // Confirmar matrícula
-    const confirmedAt = new Date().toISOString();
-    const { data: confirmed, error: confirmErr } = await supabase
-      .from('enrollments')
-      .update({
-        status: 'confirmed',
-        journal_id: asiento.journal_id,
-        enrollment_ref: enrollRef,
-        confirmed_at: confirmedAt,
-      })
-      .eq('id', id)
-      .select()
-      .single();
-    if (confirmErr) return res.status(500).json({ error: 'Error al confirmar matrícula', detail: confirmErr.message });
-    return res.json({
-      enrollment_ref: enrollRef,
-      confirmed_at: confirmedAt,
-      journal_id: asiento.journal_id,
-      status: 'confirmed',
-      enrollment: confirmed,
-    });
-  } catch (e) {
-    return res.status(500).json({ error: 'Error interno', detail: e.message });
-  }
-});
-
-// GET /api/enrollments/:id — ficha completa
-app.get('/api/enrollments/:id', auth, async (req, res) => {
-  try {
-    const userId = req.user.id;
-    const { id } = req.params;
-    const { data: enrollment, error } = await supabase
-      .from('enrollments')
-      .select(`
-        id, user_id, school_id, course_id, student_name, student_dob,
-        student_gender, student_photo_url, document_number,
-        tutor_name, tutor_phone, status, journal_id, enrollment_ref,
-        created_at, confirmed_at
-      `)
-      .eq('id', id)
-      .eq('user_id', userId)
-      .single();
-    if (error || !enrollment) return res.status(404).json({ error: 'Matrícula no encontrada' });
-    // Documentos
-    const { data: docs } = await supabase
-      .from('enrollment_documents')
-      .select('id, doc_type, file_url, required, uploaded_at')
-      .eq('enrollment_id', id);
-    // Curso
-    const { data: course } = await supabase
-      .from('school_courses')
-      .select('id, name, level, academic_year, price_xaf, fee_xaf, available_seats, total_seats')
-      .eq('id', enrollment.course_id)
-      .single();
-    return res.json({ ...enrollment, documents: docs || [], course: course || null });
-  } catch (e) {
-    return res.status(500).json({ error: 'Error interno', detail: e.message });
-  }
-});
-
   httpServer.listen(PORT, '0.0.0.0', async () => {
     console.log(`\n😎 EGCHAT API + WebSocket SFU en http://0.0.0.0:${PORT}`);
     console.log(`   SFU WebSocket: ws://0.0.0.0:${PORT}/api/call/sfu-ws`);
@@ -14950,6 +10924,7 @@ app.get('/api/enrollments/:id', auth, async (req, res) => {
       `});
     } catch {}
   });
+  updateUserVersions();
 }
 
 // ══════════════════════════════════════════════════════════════════
@@ -15046,18 +11021,20 @@ app.get('/admin/kyc/stats', requireAdmin, async (req, res) => {
   try {
     if (!supabase) return res.json({ total_applications:0, pending_review:0, approved_today:0, rejected_today:0, avg_risk_score:0, high_risk_count:0, screening_hits_unreviewed:0, sars_overdue:0 });
 
+    const today = new Date(); today.setHours(0,0,0,0);
+
     const [total, pending, approvedToday, rejectedToday, highRisk, sarsOverdue] = await Promise.all([
       supabase.from('kyc_verifications').select('id', { count: 'exact', head: true }),
-      // Cola de verificación = AUTO_APPROVED pendientes de revisión humana
       supabase.from('kyc_verifications').select('id', { count: 'exact', head: true })
-        .in('status', ['AUTO_APPROVED']),
+        .in('status', ['submitted','PENDING_REVIEW','under_review','MANUAL_REVIEW']),
       supabase.from('kyc_verifications').select('id', { count: 'exact', head: true })
-        .in('status', ['APPROVED']),
+        .in('status', ['approved','APPROVED','AUTO_APPROVED'])
+        .gte('reviewed_at', today.toISOString()),
       supabase.from('kyc_verifications').select('id', { count: 'exact', head: true })
-        .in('status', ['REJECTED']),
-      // Riesgo alto: risk_level HIGH o risk_score > 70
+        .in('status', ['rejected','REJECTED'])
+        .gte('reviewed_at', today.toISOString()),
       supabase.from('kyc_verifications').select('id', { count: 'exact', head: true })
-        .or('risk_level.eq.HIGH,risk_score.gt.70'),
+        .in('risk_level', ['high','HIGH']),
       supabase.from('suspicious_activity_reports').select('id', { count: 'exact', head: true })
         .not('status', 'in', '("SENT_TO_ANIF","ACKNOWLEDGED","CLOSED")')
         .lt('detected_at', new Date(Date.now() - 72*3600*1000).toISOString()),
@@ -15089,17 +11066,14 @@ app.get('/admin/kyc/pending', requireAdmin, async (req, res) => {
     const status    = req.query.status;
     const riskLevel = req.query.risk_level;
 
-    // Estados reales de kyc_verificaciones en producción: la cola de
-    // verificación BANGE son los AUTO_APPROVED (aprobados auto pendientes
-    // de revisión humana), más los IN_PROGRESS.
-    const defaultStatuses = ['AUTO_APPROVED', 'IN_PROGRESS'];
+    const defaultStatuses = ['submitted','PENDING_REVIEW','under_review','MANUAL_REVIEW'];
     const statuses = status ? [status] : defaultStatuses;
 
     let query = supabase
       .from('kyc_verifications')
       .select(`id, session_id, status, risk_level, risk_score, bank_decision, submitted_at, created_at,
                full_name, nationality, doc_type,
-               users:user_id (id, phone, full_name, avatar_url, status)`,
+               users:user_id (id, phone, status)`,
               { count: 'exact' })
       .in('status', statuses)
       .order('submitted_at', { ascending: true, nullsFirst: false })
@@ -15121,9 +11095,7 @@ app.get('/admin/kyc/pending', requireAdmin, async (req, res) => {
       created_at:       a.created_at,
       user_phone:       a.users?.phone,
       user_status:      a.users?.status,
-      full_name:        a.full_name || a.users?.full_name || a.users?.phone,
-      avatar_url:       a.users?.avatar_url || null,
-      phone:            a.users?.phone || null,
+      full_name:        a.full_name,
       nationality:      a.nationality,
       document_type:    a.doc_type,
       ocr_confidence:   null,
@@ -15511,107 +11483,6 @@ app.get('/api/kyc/pending', requireAdmin, async (req, res) => {
 // ══════════════════════════════════════════════════════════════════
 
 // ══════════════════════════════════════════════════════════════════
-// Centro Legal: versiones vigentes y aceptaciones
-// ══════════════════════════════════════════════════════════════════
-// El texto de los documentos viaja dentro de la app (src/legal/content) y se
-// publica por OTA; aquí solo viven las versiones vigentes y el registro de
-// aceptación. Los identificadores y versiones deben coincidir con
-// egchat-mobile/src/legal/registry.ts.
-const LEGAL_DOCUMENTS = [
-  { id: 'terms', version: '1.1.0', publishedAt: '2026-11-12', effectiveAt: '2026-11-12' },
-  { id: 'privacy', version: '1.1.0', publishedAt: '2026-11-12', effectiveAt: '2026-11-12' },
-];
-const LEGAL_DOCUMENT_VERSIONS = new Map(LEGAL_DOCUMENTS.map((doc) => [doc.id, doc.version]));
-const LEGAL_LANGUAGES = new Set(['es', 'fr', 'en', 'zh']);
-const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
-
-const mapLegalAcceptance = (row) => ({
-  documentId: row.document_id,
-  version: row.version,
-  language: row.language,
-  acceptedAt: row.accepted_at,
-});
-
-// GET /api/legal/requirements — versión vigente de cada documento y lo que el
-// usuario ya aceptó (en cualquier dispositivo).
-app.get('/api/legal/requirements', auth, async (req, res) => {
-  try {
-    const userId = String(req.user.id || '');
-    if (!UUID_PATTERN.test(userId)) {
-      return res.json({ documents: LEGAL_DOCUMENTS, accepted: [] });
-    }
-    const { data, error } = await supabase
-      .from('legal_acceptances')
-      .select('document_id, version, language, accepted_at')
-      .eq('user_id', userId)
-      .order('accepted_at', { ascending: false });
-    if (error && !tablaAuxiliarAusente(error)) throw error;
-    res.json({
-      documents: LEGAL_DOCUMENTS,
-      accepted: (data || []).map(mapLegalAcceptance),
-    });
-  } catch (e) {
-    console.error('[LEGAL] requirements:', e.message);
-    res.status(500).json({ message: 'No se pudieron leer las aceptaciones' });
-  }
-});
-
-// POST /api/legal/acceptance — registro idempotente. No guarda IP ni agente de
-// usuario: solo usuario, documento, versión, idioma y fecha de aceptación.
-app.post('/api/legal/acceptance', auth, async (req, res) => {
-  const entries = req.body?.acceptances;
-  if (!Array.isArray(entries) || entries.length === 0 || entries.length > LEGAL_DOCUMENTS.length) {
-    return res.status(400).json({ message: 'Aceptaciones inválidas' });
-  }
-
-  const userId = String(req.user.id || '');
-  if (!UUID_PATTERN.test(userId)) {
-    return res.status(400).json({ message: 'Usuario no válido para registrar aceptaciones' });
-  }
-
-  const now = Date.now();
-  const maxSkew = 5 * 60 * 1000;
-  const rows = [];
-  for (const entry of entries) {
-    const documentId = typeof entry?.documentId === 'string' ? entry.documentId : '';
-    const version = typeof entry?.version === 'string' ? entry.version : '';
-    const language = typeof entry?.language === 'string' ? entry.language.toLowerCase() : '';
-    if (LEGAL_DOCUMENT_VERSIONS.get(documentId) !== version) {
-      return res.status(400).json({ message: `Documento o versión no reconocidos: ${documentId}` });
-    }
-    if (!LEGAL_LANGUAGES.has(language)) {
-      return res.status(400).json({ message: 'Idioma no válido' });
-    }
-    const parsed = typeof entry?.acceptedAt === 'string' ? Date.parse(entry.acceptedAt) : NaN;
-    const acceptedAt = Number.isFinite(parsed) && parsed <= now + maxSkew
-      ? new Date(parsed).toISOString()
-      : new Date(now).toISOString();
-    rows.push({
-      user_id: userId,
-      document_id: documentId,
-      version,
-      language,
-      accepted_at: acceptedAt,
-    });
-  }
-
-  try {
-    const { data, error } = await supabase
-      .from('legal_acceptances')
-      .upsert(rows, { onConflict: 'user_id,document_id,version', ignoreDuplicates: true })
-      .select('document_id');
-    if (error) throw error;
-    res.json({ success: true, saved: (data || []).length });
-  } catch (e) {
-    if (tablaAuxiliarAusente(e)) {
-      return res.status(503).json({ message: 'El registro de aceptaciones todavía no está disponible' });
-    }
-    console.error('[LEGAL] acceptance:', e.message);
-    res.status(500).json({ message: 'No se pudo guardar la aceptación' });
-  }
-});
-
-// ══════════════════════════════════════════════════════════════════
 // Canales sin teléfono inteligente (USSD / SMS / IVR)
 // ══════════════════════════════════════════════════════════════════
 // El menú de marcación lee y mueve dinero por la misma primitiva que la app —
@@ -15660,519 +11531,6 @@ if (supabase) {
     egpayChannels.closeStale().catch((e) => console.error('[CANAL] cierre de sesiones:', e.message));
   }, 5 * 60 * 1000).unref();
 }
-
-// ══════════════════════════════════════════════════════════════════
-// Dashboard KYC — /api/v1/admin/kyc
-// ══════════════════════════════════════════════════════════════════
-
-// ── GET /api/v1/admin/kyc/pending — lista paginada ───────────────
-app.get('/api/v1/admin/kyc/pending', requireAdmin, async (req, res) => {
-  try {
-    if (!supabase) return res.json({ applications: [], total: 0, page: 1, totalPages: 0 });
-
-    const page      = Math.max(1, parseInt(req.query.page)  || 1);
-    const limit     = Math.min(100, Math.max(1, parseInt(req.query.limit) || 20));
-    const statusQ   = req.query.status;
-    const riskQ     = req.query.risk;
-
-    // Estados reales de kyc_verificaciones en producción; ?status= explícito manda
-    const defaultStatuses = ['AUTO_APPROVED', 'IN_PROGRESS', 'APPROVED', 'draft'];
-    const statuses = (statusQ && statusQ !== 'all') ? [statusQ] : defaultStatuses;
-
-    let query = supabase
-      .from('kyc_verifications')
-      .select(`id, session_id, status, risk_level, risk_score, bank_decision,
-               submitted_at, reviewed_at, created_at,
-               full_name, nationality, doc_type, doc_number,
-               rejection_reason, reviewer_notes,
-               users:user_id (id, phone, full_name, avatar_url)`,
-              { count: 'exact' })
-      .in('status', statuses)
-      .order('submitted_at', { ascending: true, nullsFirst: false })
-      .range((page - 1) * limit, page * limit - 1);
-
-    if (riskQ && riskQ !== 'all') query = query.eq('risk_level', riskQ);
-
-    const { data, count, error } = await query;
-    if (error) throw error;
-
-    const applications = (data || []).map((a) => ({
-      id:            a.id,
-      session_id:    a.session_id,
-      status:        a.status,
-      risk_level:    a.risk_level || 'low',
-      risk_score:    a.risk_score || 0,
-      bank_decision: a.bank_decision,
-      submitted_at:  a.submitted_at,
-      reviewed_at:   a.reviewed_at,
-      created_at:    a.created_at,
-      full_name:     a.full_name || a.users?.full_name || a.users?.phone,
-      avatar_url:    a.users?.avatar_url || null,
-      phone:         a.users?.phone || null,
-      nationality:   a.nationality,
-      doc_type:      a.doc_type,
-      doc_number:    a.doc_number,
-      user:          a.users || null,
-    }));
-
-    res.json({
-      applications,
-      total:      count || 0,
-      page,
-      totalPages: Math.ceil((count || 0) / limit),
-    });
-  } catch (e) {
-    console.error('[v1/admin/kyc/pending]', e.message);
-    res.status(500).json({ error: 'SERVER_ERROR', message: e.message });
-  }
-});
-
-// ── GET /api/v1/admin/kyc/:id — detalle completo ─────────────────
-app.get('/api/v1/admin/kyc/:id', requireAdmin, async (req, res) => {
-  try {
-    if (!supabase) return res.status(503).json({ error: 'DB_UNAVAILABLE' });
-
-    const { id } = req.params;
-
-    // Buscar por user_id primero; si no hay fila, buscar por id de verificación
-    let { data, error } = await supabase
-      .from('kyc_verifications')
-      .select(`*, users:user_id (id, phone, full_name, avatar_url, role, is_suspended)`)
-      .eq('user_id', id)
-      .maybeSingle();
-
-    if (error) throw error;
-
-    if (!data) {
-      const result = await supabase
-        .from('kyc_verifications')
-        .select(`*, users:user_id (id, phone, full_name, avatar_url, role, is_suspended)`)
-        .eq('id', id)
-        .maybeSingle();
-      if (result.error) throw result.error;
-      data = result.data;
-    }
-
-    if (!data) return res.status(404).json({ error: 'NOT_FOUND', message: 'KYC no encontrado' });
-
-    data.display_name   = data.full_name || data.users?.full_name || data.users?.phone;
-    data.display_avatar = data.photo_selfie_url || data.users?.avatar_url || null;
-    // Campos directos que espera el bundle del dashboard KYC
-    data.full_name      = data.full_name || data.users?.full_name || data.users?.phone;
-    data.avatar_url     = data.photo_selfie_url || data.users?.avatar_url || null;
-    data.user_phone     = data.users?.phone || null;
-
-    res.json(data);
-  } catch (e) {
-    console.error('[v1/admin/kyc/:id]', e.message);
-    res.status(500).json({ error: 'SERVER_ERROR', message: e.message });
-  }
-});
-
-// ── GET /api/v1/admin/kyc/:id/audit — historial de acciones ──────
-app.get('/api/v1/admin/kyc/:id/audit', requireAdmin, async (req, res) => {
-  try {
-    if (!supabase) return res.json([]);
-
-    const { id } = req.params;
-
-    // Intentar tabla de auditoría; si no existe, devolver array vacío
-    const { data, error } = await supabase
-      .from('kyc_audit_log')
-      .select('*')
-      .or(`kyc_id.eq.${id},user_id.eq.${id}`)
-      .order('created_at', { ascending: false })
-      .limit(100);
-
-    if (error) {
-      // Tabla inexistente u otro error no crítico — devolver vacío
-      return res.json([]);
-    }
-
-    res.json(data || []);
-  } catch (e) {
-    console.error('[v1/admin/kyc/:id/audit]', e.message);
-    res.json([]);
-  }
-});
-
-// ── POST /api/v1/admin/kyc/:id/approve — aprobar ─────────────────
-app.post('/api/v1/admin/kyc/:id/approve', requireAdmin, async (req, res) => {
-  try {
-    const { id } = req.params;
-    const { notes } = req.body || {};
-
-    if (!supabase) return res.json({ success: true, message: 'KYC aprobado (modo local)' });
-
-    // Buscar por user_id primero, luego por id de verificación
-    let kyc = null;
-    const byUser = await supabase.from('kyc_verifications').select('id').eq('user_id', id).maybeSingle();
-    if (!byUser.error && byUser.data) {
-      kyc = byUser.data;
-    } else {
-      const byId = await supabase.from('kyc_verifications').select('id').eq('id', id).maybeSingle();
-      if (!byId.error && byId.data) kyc = byId.data;
-    }
-
-    if (!kyc) return res.status(404).json({ error: 'NOT_FOUND', message: 'KYC no encontrado' });
-
-    const now = new Date().toISOString();
-    const { error } = await supabase
-      .from('kyc_verifications')
-      .update({
-        status:         'approved',
-        reviewer_notes: notes || null,
-        reviewer_id:    req.admin.id,
-        reviewed_at:    now,
-        updated_at:     now,
-      })
-      .eq('id', kyc.id);
-
-    if (error) throw error;
-
-    res.json({ success: true, message: 'KYC aprobado' });
-  } catch (e) {
-    console.error('[v1/admin/kyc/:id/approve]', e.message);
-    res.status(500).json({ error: 'SERVER_ERROR', message: e.message });
-  }
-});
-
-// ── POST /api/v1/admin/kyc/:id/reject — rechazar ─────────────────
-app.post('/api/v1/admin/kyc/:id/reject', requireAdmin, async (req, res) => {
-  try {
-    const { id } = req.params;
-    const { reason, notes } = req.body || {};
-
-    if (!reason?.trim())
-      return res.status(400).json({ error: 'MISSING_REASON', message: 'reason requerido para rechazar' });
-
-    if (!supabase) return res.json({ success: true, message: 'KYC rechazado (modo local)' });
-
-    let kyc = null;
-    const byUser = await supabase.from('kyc_verifications').select('id').eq('user_id', id).maybeSingle();
-    if (!byUser.error && byUser.data) {
-      kyc = byUser.data;
-    } else {
-      const byId = await supabase.from('kyc_verifications').select('id').eq('id', id).maybeSingle();
-      if (!byId.error && byId.data) kyc = byId.data;
-    }
-
-    if (!kyc) return res.status(404).json({ error: 'NOT_FOUND', message: 'KYC no encontrado' });
-
-    const now = new Date().toISOString();
-    const { error } = await supabase
-      .from('kyc_verifications')
-      .update({
-        status:           'rejected',
-        rejection_reason: reason.trim(),
-        reviewer_notes:   notes || null,
-        reviewer_id:      req.admin.id,
-        reviewed_at:      now,
-        updated_at:       now,
-      })
-      .eq('id', kyc.id);
-
-    if (error) throw error;
-
-    res.json({ success: true, message: 'KYC rechazado' });
-  } catch (e) {
-    console.error('[v1/admin/kyc/:id/reject]', e.message);
-    res.status(500).json({ error: 'SERVER_ERROR', message: e.message });
-  }
-});
-
-// ── POST /api/v1/admin/kyc/:id/request-info ──────────────────────
-app.post('/api/v1/admin/kyc/:id/request-info', requireAdmin, async (req, res) => {
-  try {
-    const { id } = req.params;
-    const { message, info_requested, deadline_days } = req.body || {};
-
-    if (!supabase) return res.json({ success: true, message: 'Información solicitada (modo local)' });
-
-    let kyc = null;
-    const byUser = await supabase.from('kyc_verifications').select('id').eq('user_id', id).maybeSingle();
-    if (!byUser.error && byUser.data) {
-      kyc = byUser.data;
-    } else {
-      const byId = await supabase.from('kyc_verifications').select('id').eq('id', id).maybeSingle();
-      if (!byId.error && byId.data) kyc = byId.data;
-    }
-
-    if (!kyc) return res.status(404).json({ error: 'NOT_FOUND', message: 'KYC no encontrado' });
-
-    const now = new Date().toISOString();
-    const noteText = [
-      message ? `Mensaje: ${message}` : null,
-      info_requested ? `Información requerida: ${info_requested}` : null,
-      deadline_days  ? `Plazo: ${deadline_days} días` : null,
-    ].filter(Boolean).join(' | ');
-
-    const { error } = await supabase
-      .from('kyc_verifications')
-      .update({
-        status:         'pending',
-        reviewer_notes: noteText || null,
-        reviewer_id:    req.admin.id,
-        reviewed_at:    now,
-        updated_at:     now,
-      })
-      .eq('id', kyc.id);
-
-    if (error) throw error;
-
-    res.json({ success: true, message: 'Información solicitada' });
-  } catch (e) {
-    console.error('[v1/admin/kyc/:id/request-info]', e.message);
-    res.status(500).json({ error: 'SERVER_ERROR', message: e.message });
-  }
-});
-
-// ── POST /api/v1/admin/kyc/:id/block — bloquear usuario ──────────
-app.post('/api/v1/admin/kyc/:id/block', requireAdmin, async (req, res) => {
-  try {
-    const { id } = req.params;
-    const { reason, notify_user } = req.body || {};
-
-    if (!supabase) return res.json({ success: true, message: 'Usuario bloqueado (modo local)' });
-
-    // Resolver user_id: puede venir como user_id directamente o como kyc id
-    let userId = id;
-    const uuidPattern = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
-
-    // Intentar encontrar el user_id desde kyc si id no corresponde a un usuario
-    const kycRow = await supabase
-      .from('kyc_verifications')
-      .select('user_id')
-      .eq('id', id)
-      .maybeSingle();
-    if (!kycRow.error && kycRow.data) {
-      userId = kycRow.data.user_id;
-    }
-
-    if (!uuidPattern.test(userId))
-      return res.status(400).json({ error: 'INVALID_ID', message: 'ID de usuario no válido' });
-
-    const now = new Date().toISOString();
-    const { error } = await supabase
-      .from('users')
-      .update({
-        is_suspended:            true,
-        suspended_at:            now,
-        suspension_reason:       reason || 'Bloqueado por revisión KYC/AML',
-        suspension_requirements: null,
-      })
-      .eq('id', userId);
-
-    if (error) throw error;
-
-    if (notify_user) {
-      emitToUser(userId, {
-        type:    'account_suspended',
-        reason:  reason || 'Bloqueado por revisión KYC/AML',
-        support_email: 'soporte@egchat.gq',
-      });
-    }
-
-    res.json({ success: true, message: 'Usuario bloqueado' });
-  } catch (e) {
-    console.error('[v1/admin/kyc/:id/block]', e.message);
-    res.status(500).json({ error: 'SERVER_ERROR', message: e.message });
-  }
-});
-
-// ── GET /api/v1/kyc/docs/:id/signed-url — URL firmada ────────────
-app.get('/api/v1/kyc/docs/:id/signed-url', requireAdmin, async (req, res) => {
-  try {
-    const { id } = req.params;
-    const docType = req.query.doc_type || '';
-
-    if (!supabase) return res.json({ url: null });
-
-    // Intentar obtener la URL del documento desde kyc_verifications
-    const { data: kyc } = await supabase
-      .from('kyc_verifications')
-      .select('doc_front_url, doc_back_url, selfie_url, user_id')
-      .or(`id.eq.${id},user_id.eq.${id}`)
-      .maybeSingle();
-
-    let storagePath = null;
-    if (kyc) {
-      if (docType === 'back')   storagePath = kyc.doc_back_url;
-      else if (docType === 'selfie') storagePath = kyc.selfie_url;
-      else                      storagePath = kyc.doc_front_url;
-    }
-
-    if (!storagePath) return res.json({ url: null });
-
-    // Si ya es una URL firmada o pública completa, devolverla directamente
-    if (storagePath.startsWith('http')) return res.json({ url: storagePath });
-
-    // Generar URL firmada desde el bucket kyc-docs
-    const { data: signed, error: signError } = await supabase.storage
-      .from('kyc-docs')
-      .createSignedUrl(storagePath, 300); // 5 minutos
-
-    if (signError || !signed?.signedUrl) return res.json({ url: null });
-
-    res.json({ url: signed.signedUrl });
-  } catch (e) {
-    console.error('[v1/kyc/docs/:id/signed-url]', e.message);
-    res.json({ url: null });
-  }
-});
-
-// ══════════════════════════════════════════════════════════════════
-// FIN Dashboard KYC v1
-// ══════════════════════════════════════════════════════════════════
-
-// ══════════════════════════════════════════════════════════════════
-// KYC — listado de usuarios completados
-// ══════════════════════════════════════════════════════════════════
-
-app.get('/admin/kyc/', requireAdmin, async (req, res) => {
-  try {
-    if (!supabase) return res.json({ data: [], total: 0 });
-
-    const page  = Math.max(1, parseInt(req.query.page)  || 1);
-    const limit = Math.min(100, parseInt(req.query.limit) || 20);
-    const statusFilter = req.query.status;
-    const riskFilter   = req.query.risk;
-
-    const approvedStatuses = ['approved', 'completed', 'APPROVED', 'COMPLETED'];
-    const statuses = statusFilter ? [statusFilter] : approvedStatuses;
-
-    let query = supabase
-      .from('kyc_verifications')
-      .select(
-        `id, session_id, status, risk_level, risk_score, bank_decision,
-         submitted_at, created_at, full_name, nationality, doc_type,
-         users:user_id (id, phone, status)`,
-        { count: 'exact' }
-      )
-      .in('status', statuses)
-      .order('submitted_at', { ascending: false })
-      .range((page - 1) * limit, page * limit - 1);
-
-    if (riskFilter) query = query.eq('risk_level', riskFilter);
-
-    const { data, count, error } = await query;
-    if (error) throw error;
-
-    res.json({ data: data || [], total: count || 0, page, limit });
-  } catch (e) {
-    console.error('[admin/kyc/]', e.message);
-    res.status(500).json({ error: 'KYC_LIST_ERROR', message: e.message });
-  }
-});
-
-// ══════════════════════════════════════════════════════════════════
-// AML — Anti Money Laundering
-// ══════════════════════════════════════════════════════════════════
-
-app.get('/aml/transactions/flagged', requireAdmin, async (req, res) => {
-  try {
-    if (!supabase) return res.json({ data: [], total: 0 });
-
-    const { data, count, error } = await supabase
-      .from('aml_flags')
-      .select('*', { count: 'exact' })
-      .order('created_at', { ascending: false })
-      .limit(100);
-
-    if (error) {
-      // Table does not exist — return empty result instead of 500
-      if (error.code === '42P01' || (error.message || '').includes('does not exist')) {
-        return res.json({ data: [], total: 0 });
-      }
-      throw error;
-    }
-
-    res.json({ data: data || [], total: count || 0 });
-  } catch (e) {
-    console.error('[aml/transactions/flagged]', e.message);
-    res.json({ data: [], total: 0 });
-  }
-});
-
-app.get('/aml/transactions/', requireAdmin, async (req, res) => {
-  try {
-    if (!supabase) return res.json({ data: [], total: 0 });
-
-    const page  = Math.max(1, parseInt(req.query.page)  || 1);
-    const limit = Math.min(100, parseInt(req.query.limit) || 20);
-
-    const { data, count, error } = await supabase
-      .from('ledger_journals')
-      .select('id, kind, status, total_amount, currency, created_at, description, requires_approval', { count: 'exact' })
-      .order('created_at', { ascending: false })
-      .range((page - 1) * limit, page * limit - 1);
-
-    if (error) {
-      if (error.code === '42P01' || (error.message || '').includes('does not exist')) {
-        return res.json({ data: [], total: 0, page, limit });
-      }
-      throw error;
-    }
-
-    res.json({ data: data || [], total: count || 0, page, limit });
-  } catch (e) {
-    console.error('[aml/transactions/]', e.message);
-    res.status(500).json({ error: 'AML_TX_ERROR', message: e.message });
-  }
-});
-
-app.get('/aml/sar', requireAdmin, async (req, res) => {
-  try {
-    if (!supabase) return res.json({ data: [], total: 0 });
-
-    const { data, count, error } = await supabase
-      .from('sar_reports')
-      .select('*', { count: 'exact' })
-      .order('created_at', { ascending: false })
-      .limit(100);
-
-    if (error) {
-      if (error.code === '42P01' || (error.message || '').includes('does not exist')) {
-        return res.json({ data: [], total: 0 });
-      }
-      throw error;
-    }
-
-    res.json({ data: data || [], total: count || 0 });
-  } catch (e) {
-    console.error('[aml/sar]', e.message);
-    res.json({ data: [], total: 0 });
-  }
-});
-
-app.post('/aml/sar/', requireAdmin, async (req, res) => {
-  try {
-    if (!supabase) return res.status(503).json({ success: false, error: 'SAR reporting not configured' });
-
-    const { user_id, description, amount, currency, type } = req.body;
-    if (!user_id || !description) {
-      return res.status(400).json({ success: false, error: 'MISSING_FIELDS', message: 'user_id and description are required' });
-    }
-
-    const { data, error } = await supabase
-      .from('sar_reports')
-      .insert({ user_id, description, amount, currency, type, created_by: req.admin?.id || null, created_at: new Date().toISOString() })
-      .select()
-      .single();
-
-    if (error) {
-      if (error.code === '42P01' || (error.message || '').includes('does not exist')) {
-        return res.status(503).json({ success: false, error: 'SAR reporting not configured' });
-      }
-      throw error;
-    }
-
-    res.status(201).json({ success: true, data });
-  } catch (e) {
-    console.error('[aml/sar POST]', e.message);
-    res.status(500).json({ success: false, error: 'SAR_CREATE_ERROR', message: e.message });
-  }
-});
 
 // ══════════════════════════════════════════════════════════════════
 // EGCHAT BUSINESS — FASE 2: BASE EMPRESARIAL
@@ -17590,5 +12948,194 @@ app.get('/api/business/my-company/wallet', auth, async (req, res) => {
   }
 });
 
+// ─────────────────────────────────────────────
+// BUSINESS ORDERS — Pedidos de clientes
+// ─────────────────────────────────────────────
+
+// POST /api/business/orders
+// Cliente crea un pedido (con chat automático al vendedor)
+app.post('/api/business/orders', auth, async (req, res) => {
+  try {
+    const { company_id, item_id, quantity = 1, notes, delivery_address } = req.body;
+    if (!company_id || !item_id) {
+      return res.status(400).json({ error: 'MISSING_FIELDS', message: 'company_id e item_id son obligatorios' });
+    }
+
+    // Leer empresa y producto
+    const { data: company } = await supabase
+      .from('business_companies')
+      .select('id, trade_name, owner_user_id, status, is_public')
+      .eq('id', company_id).eq('status', 'approved').eq('is_public', true).single();
+    if (!company) return res.status(404).json({ error: 'NOT_FOUND', message: 'Empresa no encontrada' });
+
+    const { data: item } = await supabase
+      .from('business_catalog_items')
+      .select('id, name, price, currency, available, unit, description')
+      .eq('id', item_id).eq('company_id', company_id).eq('available', true).single();
+    if (!item) return res.status(404).json({ error: 'NOT_FOUND', message: 'Producto no disponible' });
+
+    if (company.owner_user_id === req.user.id) {
+      return res.status(400).json({ error: 'SELF_ORDER', message: 'No puedes pedir en tu propia tienda' });
+    }
+
+    const orderId = require('crypto').randomUUID();
+    const totalAmount = item.price * parseInt(quantity);
+    const idempotencyKey = `order-${orderId}`;
+
+    // Crear pedido en business_operations
+    const { data: order, error: orderErr } = await supabase
+      .from('business_operations')
+      .insert({
+        id: orderId,
+        company_id,
+        operation_type: 'sale',
+        amount: totalAmount,
+        currency: item.currency,
+        description: `Pedido: ${item.name} x${quantity}`,
+        catalog_item_id: item_id,
+        quantity: parseInt(quantity),
+        customer_name: null, // se rellenará con el nombre del usuario
+        notes: notes || null,
+        status: 'pending',
+        created_by: req.user.id,
+      })
+      .select().single();
+
+    if (orderErr) return res.status(400).json({ error: orderErr.code, message: orderErr.message });
+
+    // Crear/abrir chat entre comprador y vendedor
+    let chatId = null;
+    try {
+      // Buscar si ya existe chat directo entre ambos
+      const { data: existingChats } = await supabase
+        .from('chat_participants')
+        .select('chat_id')
+        .eq('user_id', req.user.id);
+
+      let foundChat = null;
+      if (existingChats?.length) {
+        const chatIds = existingChats.map(c => c.chat_id);
+        const { data: sellerChats } = await supabase
+          .from('chat_participants')
+          .select('chat_id')
+          .eq('user_id', company.owner_user_id)
+          .in('chat_id', chatIds);
+        if (sellerChats?.length) {
+          // Verificar que es chat directo (2 participantes)
+          for (const sc of sellerChats) {
+            const { count } = await supabase
+              .from('chat_participants')
+              .select('*', { count: 'exact', head: true })
+              .eq('chat_id', sc.chat_id);
+            if (count === 2) { foundChat = sc.chat_id; break; }
+          }
+        }
+      }
+
+      if (foundChat) {
+        chatId = foundChat;
+      } else {
+        // Crear chat nuevo
+        const { data: newChat } = await supabase
+          .from('chats')
+          .insert({ type: 'direct', created_by: req.user.id })
+          .select().single();
+        if (newChat) {
+          chatId = newChat.id;
+          await supabase.from('chat_participants').insert([
+            { chat_id: chatId, user_id: req.user.id },
+            { chat_id: chatId, user_id: company.owner_user_id },
+          ]);
+        }
+      }
+
+      // Enviar mensaje automático con el pedido
+      if (chatId) {
+        const orderMsg = `🛍️ *Nuevo pedido #${orderId.slice(0,8)}*\n\n📦 ${item.name}\n💰 ${totalAmount.toLocaleString()} ${item.currency}\n🔢 Cantidad: ${quantity}${notes ? `\n📝 Nota: ${notes}` : ''}${delivery_address ? `\n📍 Entrega: ${delivery_address}` : ''}\n\n_Responde aquí para coordinar el envío_`;
+        await supabase.from('messages').insert({
+          chat_id: chatId,
+          sender_id: req.user.id,
+          content: orderMsg,
+          type: 'text',
+        });
+      }
+    } catch (chatErr) {
+      console.error('[ORDERS] chat error (non-fatal):', chatErr);
+    }
+
+    logAudit && logAudit({ action: 'business_order', userId: req.user.id, companyId: company_id, orderId, ip: req.ip });
+
+    res.status(201).json({
+      order: { id: orderId, amount: totalAmount, currency: item.currency, status: 'pending', item: item.name },
+      chatId,
+    });
+  } catch (err) {
+    console.error('[ORDERS] error:', err);
+    res.status(500).json({ error: 'SERVER_ERROR', message: err.message });
+  }
+});
+
+// GET /api/business/my-company/orders
+// Dueño ve los pedidos recibidos en su empresa
+app.get('/api/business/my-company/orders', auth, async (req, res) => {
+  try {
+    const { data: company } = await supabase
+      .from('business_companies')
+      .select('id').eq('owner_user_id', req.user.id).single();
+    if (!company) return res.status(404).json({ error: 'NOT_FOUND' });
+
+    const { page = 1, limit = 20, status } = req.query;
+    const offset = (parseInt(page) - 1) * parseInt(limit);
+
+    let q = supabase
+      .from('business_operations')
+      .select(`
+        id, operation_type, amount, currency, description, quantity,
+        customer_name, notes, status, created_at,
+        catalog_item_id,
+        users!created_by(id, full_name, phone, avatar_url)
+      `, { count: 'exact' })
+      .eq('company_id', company.id)
+      .eq('operation_type', 'sale')
+      .order('created_at', { ascending: false })
+      .range(offset, offset + parseInt(limit) - 1);
+
+    if (status) q = q.eq('status', status);
+
+    const { data, count, error } = await q;
+    if (error) return res.status(400).json({ error: error.code, message: error.message });
+
+    res.json({ orders: data || [], total: count || 0 });
+  } catch (err) {
+    res.status(500).json({ error: 'SERVER_ERROR', message: err.message });
+  }
+});
+
+// PATCH /api/business/my-company/orders/:orderId
+// Dueño actualiza estado del pedido (confirmed, shipped, delivered, cancelled)
+app.patch('/api/business/my-company/orders/:orderId', auth, async (req, res) => {
+  try {
+    const { orderId } = req.params;
+    const { status } = req.body;
+    const allowed = ['pending','completed','cancelled'];
+    if (!allowed.includes(status)) return res.status(400).json({ error: 'INVALID_STATUS' });
+
+    const { data: company } = await supabase
+      .from('business_companies')
+      .select('id').eq('owner_user_id', req.user.id).single();
+    if (!company) return res.status(404).json({ error: 'NOT_FOUND' });
+
+    const { data, error } = await supabase
+      .from('business_operations')
+      .update({ status, updated_at: new Date().toISOString() })
+      .eq('id', orderId).eq('company_id', company.id)
+      .select().single();
+
+    if (error) return res.status(400).json({ error: error.code, message: error.message });
+    res.json({ order: data });
+  } catch (err) {
+    res.status(500).json({ error: 'SERVER_ERROR', message: err.message });
+  }
+});
 
 module.exports = app;
