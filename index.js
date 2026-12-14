@@ -11540,13 +11540,16 @@ if (supabase) {
 // Parámetros: ?q=&city=&category=&page=1&limit=20
 app.get('/api/business/directory', async (req, res) => {
   try {
-    const { q, city, category, page = 1, limit = 20 } = req.query;
+    // El cliente móvil envía `search`; el histórico de la web enviaba `q`
+    const q = req.query.q || req.query.search;
+    const { city, category, page = 1, limit = 20 } = req.query;
     const offset = (parseInt(page) - 1) * parseInt(limit);
     let query = supabase
       .from('business_companies')
       .select(`
         id, trade_name, legal_name, category_id, city, description,
         logo_url, cover_url, phone, email, website, verified, is_public,
+        business_catalog_items(count),
         business_categories(id, name, icon, color)
       `)
       .eq('status', 'approved')
@@ -11705,12 +11708,16 @@ app.put('/api/business/my-company', auth, async (req, res) => {
       .eq('owner_user_id', req.user.id)
       .maybeSingle();
     if (!existing) return res.status(404).json({ error: 'NOT_FOUND', message: 'No tienes empresa registrada' });
-    if (!['draft', 'pending_docs'].includes(existing.status)) {
-      return res.status(403).json({ error: 'FORBIDDEN', message: 'Solo puedes editar si el estado es draft o pending_docs' });
-    }
-    const allowed = ['trade_name','legal_name','category_id','city','address','phone','email','website','description','logo_url','cover_url'];
+    const allowed = ['trade_name','legal_name','category_id','city','address','phone','email','website','description','logo_url','cover_url','is_public'];
     const updates = {};
     for (const k of allowed) if (req.body[k] !== undefined) updates[k] = req.body[k];
+    // Imagen de marca y visibilidad del perfil se pueden cambiar con la empresa
+    // ya aprobada; el resto de datos solo en draft/pending_docs.
+    const keys = Object.keys(updates);
+    const alwaysEditable = keys.length > 0 && keys.every(k => ['logo_url','cover_url','is_public'].includes(k));
+    if (!alwaysEditable && !['draft', 'pending_docs'].includes(existing.status)) {
+      return res.status(403).json({ error: 'FORBIDDEN', message: 'Solo puedes editar si el estado es draft o pending_docs' });
+    }
     updates.updated_at = new Date().toISOString();
     const { data, error } = await supabase
       .from('business_companies')
@@ -12055,15 +12062,15 @@ app.get('/api/business/my-company/dashboard', auth, async (req, res) => {
 
     // Productos del catálogo
     const { count: productsCount } = await supabase
-      .from('catalog_items')
+      .from('business_catalog_items')
       .select('*', { count: 'exact', head: true })
-      .eq('business_id', company.id);
+      .eq('company_id', company.id);
 
     // Operaciones recientes (últimos 30 días)
     const thirtyDaysAgo = new Date(Date.now() - 30 * 24 * 60 * 60 * 1000).toISOString();
     const { data: recentOps } = await supabase
       .from('business_operations')
-      .select('id, type, amount, currency, created_at')
+      .select('id, operation_type, amount, currency, created_at, description')
       .eq('company_id', company.id)
       .gte('created_at', thirtyDaysAgo)
       .order('created_at', { ascending: false })
@@ -12077,7 +12084,7 @@ app.get('/api/business/my-company/dashboard', auth, async (req, res) => {
       .from('business_operations')
       .select('amount, currency')
       .eq('company_id', company.id)
-      .eq('type', 'sale')
+      .eq('operation_type', 'sale')
       .gte('created_at', monthStart.toISOString());
 
     let totalRevenue = 0;
@@ -12085,6 +12092,24 @@ app.get('/api/business/my-company/dashboard', auth, async (req, res) => {
       totalRevenue = monthlyRevenue.reduce((sum, op) => sum + (parseFloat(op.amount) || 0), 0);
     }
 
+    // Pedidos pendientes (badge del dashboard)
+    const { count: pendingOrdersCount } = await supabase
+      .from('business_operations')
+      .select('*', { count: 'exact', head: true })
+      .eq('company_id', company.id)
+      .eq('operation_type', 'sale')
+      .eq('status', 'pending');
+    // Últimos pedidos recibidos (sección "Pedidos recientes")
+    const { data: recentOrders } = await supabase
+      .from('business_operations')
+      .select(`
+        id, amount, currency, description, quantity, notes, status, created_at,
+        users!created_by(id, full_name, phone, avatar_url)
+      `)
+      .eq('company_id', company.id)
+      .eq('operation_type', 'sale')
+      .order('created_at', { ascending: false })
+      .limit(3);
     res.json({
       employees: employeesCount || 0,
       branches: branchesCount || 0,
@@ -12092,6 +12117,8 @@ app.get('/api/business/my-company/dashboard', auth, async (req, res) => {
       recentOperations: recentOps || [],
       monthlyRevenue: totalRevenue,
       currency: 'XAF',
+      pendingOrders: pendingOrdersCount || 0,
+      recentOrders: recentOrders || [],
     });
   } catch (err) {
     console.error('[BUSINESS] dashboard error:', err);
@@ -13038,7 +13065,7 @@ app.post('/api/business/orders', auth, async (req, res) => {
         // Crear chat nuevo
         const { data: newChat } = await supabase
           .from('chats')
-          .insert({ type: 'direct', created_by: req.user.id })
+          .insert({ type: 'private', created_by: req.user.id })
           .select().single();
         if (newChat) {
           chatId = newChat.id;
@@ -13055,7 +13082,7 @@ app.post('/api/business/orders', auth, async (req, res) => {
         await supabase.from('messages').insert({
           chat_id: chatId,
           sender_id: req.user.id,
-          content: orderMsg,
+          text: orderMsg,
           type: 'text',
         });
       }
@@ -13133,6 +13160,97 @@ app.patch('/api/business/my-company/orders/:orderId', auth, async (req, res) => 
 
     if (error) return res.status(400).json({ error: error.code, message: error.message });
     res.json({ order: data });
+  } catch (err) {
+    res.status(500).json({ error: 'SERVER_ERROR', message: err.message });
+  }
+});
+
+// GET /api/business/my-company/orders/count
+// Contador de pedidos pendientes para el badge del dashboard
+app.get('/api/business/my-company/orders/count', auth, async (req, res) => {
+  try {
+    const { data: company } = await supabase
+      .from('business_companies')
+      .select('id')
+      .eq('owner_user_id', req.user.id)
+      .maybeSingle();
+    if (!company) return res.status(404).json({ error: 'NOT_FOUND', message: 'No tienes empresa registrada' });
+    const { count, error } = await supabase
+      .from('business_operations')
+      .select('*', { count: 'exact', head: true })
+      .eq('company_id', company.id)
+      .eq('operation_type', 'sale')
+      .eq('status', 'pending');
+    if (error) return res.status(400).json({ error: error.code, message: error.message });
+    res.json({ pending: count || 0 });
+  } catch (err) {
+    console.error('[BUSINESS] orders count error:', err);
+    res.status(500).json({ error: 'SERVER_ERROR', message: err.message });
+  }
+});
+// PUT /api/business/my-company/logo
+// Actualiza la imagen de marca (logo y portada) de la empresa
+app.put('/api/business/my-company/logo', auth, async (req, res) => {
+  try {
+    const { data: existing } = await supabase
+      .from('business_companies')
+      .select('id, status')
+      .eq('owner_user_id', req.user.id)
+      .maybeSingle();
+    if (!existing) return res.status(404).json({ error: 'NOT_FOUND', message: 'No tienes empresa registrada' });
+    const updates = { updated_at: new Date().toISOString() };
+    for (const k of ['logo_url', 'cover_url']) {
+      if (req.body[k] === undefined) continue;
+      const v = req.body[k];
+      if (typeof v === 'string' && v.trim() && !/^https?:\/\//i.test(v.trim())) {
+        return res.status(400).json({ error: 'INVALID_URL', message: `${k} debe ser una URL http(s) válida` });
+      }
+      updates[k] = (typeof v === 'string' && v.trim()) ? v.trim() : null;
+    }
+    const { data, error } = await supabase
+      .from('business_companies')
+      .update(updates)
+      .eq('id', existing.id)
+      .select('id, trade_name, logo_url, cover_url')
+      .single();
+    if (error) return res.status(400).json({ error: error.code, message: error.message });
+    logAudit && logAudit({ action: 'business_logo_update', userId: req.user.id, companyId: existing.id, ip: req.ip });
+    res.json(data);
+  } catch (err) {
+    console.error('[BUSINESS] logo update error:', err);
+    res.status(500).json({ error: 'SERVER_ERROR', message: err.message });
+  }
+});
+// GET /api/business/my-company/orders/count
+app.get('/api/business/my-company/orders/count', auth, async (req, res) => {
+  try {
+    const { data: company } = await supabase
+      .from('business_companies').select('id').eq('owner_user_id', req.user.id).single();
+    if (!company) return res.json({ pending: 0 });
+    const { count } = await supabase
+      .from('business_operations')
+      .select('*', { count: 'exact', head: true })
+      .eq('company_id', company.id).eq('operation_type', 'sale').eq('status', 'pending');
+    res.json({ pending: count || 0 });
+  } catch (err) { res.json({ pending: 0 }); }
+});
+
+// PUT /api/business/my-company/logo
+// Actualiza logo_url y cover_url de la empresa
+app.put('/api/business/my-company/logo', auth, async (req, res) => {
+  try {
+    const { logo_url, cover_url } = req.body;
+    const { data: company } = await supabase
+      .from('business_companies').select('id').eq('owner_user_id', req.user.id).single();
+    if (!company) return res.status(404).json({ error: 'NOT_FOUND' });
+
+    const { data, error } = await supabase
+      .from('business_companies')
+      .update({ logo_url: logo_url || null, cover_url: cover_url || null, updated_at: new Date().toISOString() })
+      .eq('id', company.id).select().single();
+
+    if (error) return res.status(400).json({ error: error.code, message: error.message });
+    res.json({ company: data });
   } catch (err) {
     res.status(500).json({ error: 'SERVER_ERROR', message: err.message });
   }
