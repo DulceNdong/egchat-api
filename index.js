@@ -364,7 +364,14 @@ const notifyCallPeer = async (callId, selfUserId, payload) => {
  * mensajes normales y duplicaría avisos en iOS, que ya se resuelven por VoIP.
  */
 const sendAndroidCallSignalToUsers = async (userIds, callId, type, reason) => {
-  if (!['call_answered', 'call_ended'].includes(type)) return;
+  if (
+    !['call_answered', 'call_ended', 'call_rejected', 'call_missed', 'call_cancelled'].includes(type)
+  ) {
+    console.warn(
+      `[call/fcm-signal] tipo no reconocido "${type}": Android dependerá de SSE/polling`
+    );
+    return;
+  }
   const ids = [...new Set((userIds || []).filter(Boolean).map(String))];
   if (!ids.length) return;
 
@@ -9413,10 +9420,10 @@ app.post('/api/call/reject', auth, async (req, res) => {
         status: 'rejected', ended: true, ended_at: new Date().toISOString(), updated_at: new Date().toISOString(),
       }).eq('call_id', callId).eq('target_user_id', String(req.user.id));
       if (fallbackUpdate.error) throw fallbackUpdate.error;
-      await notifyCallPeer(callId, req.user.id, { type: 'call_ended', callId, reason: 'rejected', ts: Date.now() });
+      await notifyCallPeer(callId, req.user.id, { type: 'call_rejected', callId, reason: 'rejected', ts: Date.now() });
       return res.json({ ok: true, idempotent: false });
     }
-    await notifyCallPeer(callId, req.user.id, { type: 'call_ended', callId, reason: 'rejected', ts: Date.now() });
+    await notifyCallPeer(callId, req.user.id, { type: 'call_rejected', callId, reason: 'rejected', ts: Date.now() });
     res.json({ ok: true, idempotent: data && data.idempotent ? true : false });
   } catch (e) {
     console.error('[call/reject]', e.message);
@@ -9447,10 +9454,10 @@ app.post('/api/call/cancel', auth, async (req, res) => {
         status: 'ended', ended: true, ended_at: new Date().toISOString(), end_reason: 'cancelled_by_caller', updated_at: new Date().toISOString(),
       }).eq('call_id', callId).eq('caller_id', String(req.user.id));
       if (fallbackUpdate.error) throw fallbackUpdate.error;
-      await notifyCallPeer(callId, req.user.id, { type: 'call_ended', callId, reason: 'cancelled', ts: Date.now() });
+      await notifyCallPeer(callId, req.user.id, { type: 'call_cancelled', callId, reason: 'cancelled', ts: Date.now() });
       return res.json({ ok: true, idempotent: false });
     }
-    await notifyCallPeer(callId, req.user.id, { type: 'call_ended', callId, reason: 'cancelled', ts: Date.now() });
+    await notifyCallPeer(callId, req.user.id, { type: 'call_cancelled', callId, reason: 'cancelled', ts: Date.now() });
     res.json({ ok: true, idempotent: data && data.idempotent ? true : false });
   } catch (e) {
     console.error('[call/cancel]', e.message);
@@ -9538,13 +9545,43 @@ app.get('/api/call/incoming/:userId', auth, async (req, res) => {
 // Limpieza periódica usando RPC expire_stale_calls
 setInterval(async () => {
   try {
+    // Identificar llamadas que están a punto de expirar ANTES de ejecutar
+    // la RPC, para poder notificar a los peers después.
+    const cutoff = new Date(Date.now() - 95_000).toISOString(); // 90s ring + 5s margen
+    const { data: stale } = await supabase
+      .from('call_sessions')
+      .select('call_id, caller_id, target_user_id')
+      .not('status', 'in', '("ended","rejected","missed","failed")')
+      .lt('expires_at', cutoff)
+      .limit(50);
+
     await supabase.rpc('expire_stale_calls');
-    const cutoff = new Date(Date.now() - 30 * 60 * 1000).toISOString();
+
+    // Notificar a cada peer de la expiración para que cierre la UI y
+    // retire la notificación nativa en Android/iOS.
+    if (stale?.length) {
+      for (const row of stale) {
+        const users = [...new Set([row.caller_id, row.target_user_id]
+          .filter(Boolean).map(String))];
+        const payload = {
+          type: 'call_missed',
+          callId: row.call_id,
+          reason: 'timeout',
+          ts: Date.now(),
+        };
+        emitToUsers(users, payload);
+        sendVoipSignalToUsers(users, row.call_id, 'call_missed', 'timeout').catch(() => {});
+        sendAndroidCallSignalToUsers(users, row.call_id, 'call_missed', 'timeout').catch(() => {});
+      }
+    }
+
+    // Borrar sesiones terminales antiguas (>30 min de finished)
+    const oldCutoff = new Date(Date.now() - 30 * 60 * 1000).toISOString();
     await supabase.from('call_sessions').delete()
       .in('status', ['ended','rejected','missed','failed'])
-      .lt('ended_at', cutoff);
+      .lt('ended_at', oldCutoff);
   } catch (e) { console.warn('[cleanup]', e.message); }
-}, 300000);
+}, 30000); // cada 30s en vez de 5 min: la expiración de una llamada no debe esperar 5 min
 // ─────────────────────────────────────────────────────────────────────────────
 
 // ─────────────────────────────────────────────────────────────────────────────
