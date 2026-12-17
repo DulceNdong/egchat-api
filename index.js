@@ -6505,20 +6505,11 @@ app.post('/api/call/ice', auth, async (req, res) => {
 app.get('/api/call/:callId', auth, async (req, res) => {
   const { data } = await supabase.from('call_sessions').select('*').eq('call_id', req.params.callId).single();
   if (!data) return res.status(404).json({ error: 'Llamada no encontrada' });
-  // Parse defensivo: data.offer puede venir double-stringificado (string dentro de string)
-  const parseDefensive = (val) => {
-    if (!val) return null;
-    try {
-      let parsed = typeof val === 'string' ? JSON.parse(val) : val;
-      if (typeof parsed === 'string') parsed = JSON.parse(parsed);
-      return parsed;
-    } catch { return null; }
-  };
   res.json({
-    offer: parseDefensive(data.offer),
-    answer: parseDefensive(data.answer),
-    callerCandidates: parseDefensive(data.caller_candidates),
-    calleeCandidates: parseDefensive(data.callee_candidates),
+    offer: JSON.parse(data.offer || 'null'),
+    answer: data.answer ? JSON.parse(data.answer) : null,
+    callerCandidates: JSON.parse(data.caller_candidates || '[]'),
+    calleeCandidates: JSON.parse(data.callee_candidates || '[]'),
     type: data.type,
     callerId: data.caller_id,
     targetUserId: data.target_user_id,
@@ -6937,20 +6928,11 @@ app.get('/api/call/incoming/:userId', auth, async (req, res) => {
   const callerIds = [...new Set(valid.map(s => s.caller_id).filter(Boolean))];
   const { data: callers } = await supabase.from('users').select('id, full_name, avatar_url').in('id', callerIds);
   const callersById = new Map((callers || []).map(user => [String(user.id), user]));
-  // Parse defensivo para offer (puede ser string dentro de string)
-  const parseDefensive = (val) => {
-    if (!val) return null;
-    try {
-      let parsed = typeof val === 'string' ? JSON.parse(val) : val;
-      if (typeof parsed === 'string') parsed = JSON.parse(parsed);
-      return parsed;
-    } catch { return null; }
-  };
   res.json(valid.map(s => ({
     callId: s.call_id,
     callerId: s.caller_id,
     type: s.type,
-    offer: parseDefensive(s.offer),
+    offer: JSON.parse(s.offer || 'null'),
     callerName: callersById.get(String(s.caller_id))?.full_name || 'Usuario',
     callerAvatar: callersById.get(String(s.caller_id))?.avatar_url || '',
   })));
