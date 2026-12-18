@@ -10,7 +10,6 @@ const cors = require('cors');
 const jwt = require('jsonwebtoken');
 const bcrypt = require('bcryptjs');
 const { createClient } = require('@supabase/supabase-js');
-const { createAuditLogger } = require('./middleware/auditLogger');
 
 let sentry = null;
 if (process.env.SENTRY_DSN) {
