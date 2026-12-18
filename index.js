@@ -126,7 +126,6 @@ app.use(cors(corsOptions));
 app.options('*', cors(corsOptions)); // Handle preflight for all routes
 app.use(express.json({ limit: '10mb' }));
 app.use(express.urlencoded({ limit: '10mb', extended: true }));
-app.use(createAuditLogger({ supabase }));
 
 // --- Middleware auth --------------------------------------------------
 const parseBearerToken = (header) => {
