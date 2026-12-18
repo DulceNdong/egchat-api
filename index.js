@@ -6504,15 +6504,24 @@ app.post('/api/call/ice', auth, async (req, res) => {
 app.get('/api/call/:callId', auth, async (req, res) => {
   const { data } = await supabase.from('call_sessions').select('*').eq('call_id', req.params.callId).single();
   if (!data) return res.status(404).json({ error: 'Llamada no encontrada' });
+  // Parse defensivo: data.offer puede venir double-stringificado (string dentro de string)
+  const parseDefensive = (val) => {
+    if (!val) return null;
+    try {
+      let parsed = typeof val === 'string' ? JSON.parse(val) : val;
+      if (typeof parsed === 'string') parsed = JSON.parse(parsed);
+      return parsed;
+    } catch { return null; }
+  };
   res.json({
-    offer: JSON.parse(data.offer || 'null'),
-    answer: data.answer ? JSON.parse(data.answer) : null,
-    callerCandidates: JSON.parse(data.caller_candidates || '[]'),
-    calleeCandidates: JSON.parse(data.callee_candidates || '[]'),
-    type: data.type,
-    callerId: data.caller_id,
-    targetUserId: data.target_user_id,
-    ended: data.ended,
+    offer:            parseDefensive(data.offer),
+    answer:           parseDefensive(data.answer),
+    callerCandidates: parseDefensive(data.caller_candidates),
+    calleeCandidates: parseDefensive(data.callee_candidates),
+    type:             data.type,
+    callerId:         data.caller_id,
+    targetUserId:     data.target_user_id,
+    ended:            data.ended,
   });
 });
 
@@ -6931,7 +6940,7 @@ app.get('/api/call/incoming/:userId', auth, async (req, res) => {
     callId: s.call_id,
     callerId: s.caller_id,
     type: s.type,
-    offer: JSON.parse(s.offer || 'null'),
+    offer: parseDefensive(s.offer),
     callerName: callersById.get(String(s.caller_id))?.full_name || 'Usuario',
     callerAvatar: callersById.get(String(s.caller_id))?.avatar_url || '',
   })));
