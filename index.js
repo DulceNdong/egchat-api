@@ -809,6 +809,32 @@ app.post('/api/auth/logout', auth, async (req, res) => {
   res.json({ message: 'Sesión cerrada' });
 });
 
+
+// QR Login (estilo WhatsApp Web)
+const qrSessions = new Map();
+app.post('/api/auth/qr/generate', (req, res) => {
+  const token = require('crypto').randomBytes(24).toString('hex');
+  const expires = Date.now() + 60000;
+  qrSessions.set(token, { status: 'pending', expires, sessionToken: null, user: null });
+  setTimeout(() => qrSessions.delete(token), 70000);
+  res.json({ qr_token: token, expires_at: new Date(expires).toISOString() });
+});
+app.post('/api/auth/qr/confirm/:token', auth, async (req, res) => {
+  const session = qrSessions.get(req.params.token);
+  if (!session) return res.status(404).json({ error: 'QR no valido' });
+  if (Date.now() > session.expires) { qrSessions.delete(req.params.token); return res.status(410).json({ error: 'QR expirado' }); }
+  const sessionToken = jwt.sign({ id: req.user.id, qr: true }, process.env.JWT_SECRET, { expiresIn: '7d' });
+  session.status = 'confirmed'; session.sessionToken = sessionToken;
+  session.user = { id: req.user.id, full_name: req.user.full_name, phone: req.user.phone, avatar_url: req.user.avatar_url };
+  res.json({ ok: true });
+});
+app.get('/api/auth/qr/poll/:token', (req, res) => {
+  const s = qrSessions.get(req.params.token);
+  if (!s || Date.now() > s.expires) { qrSessions.delete(req.params.token); return res.json({ status: 'expired' }); }
+  if (s.status === 'confirmed') { const d = { status: 'confirmed', token: s.sessionToken, user: s.user }; qrSessions.delete(req.params.token); return res.json(d); }
+  res.json({ status: 'pending' });
+});
+
 // Cambiar contraseña
 app.post('/api/auth/change-password', auth, async (req, res) => {
   try {
