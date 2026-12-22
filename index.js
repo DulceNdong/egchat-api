@@ -1242,20 +1242,20 @@ app.get('/api/users/:userId/e2e-key', auth, async (req, res) => {
 
 // ── Login QR desde PC ────────────────────────────────────────────────────────
 // Almacén en memoria: sessionId → { token, userId, expiresAt, confirmed }
-const qrSessions = new Map();
+const qrLoginSessions = new Map();
 
 // PC llama esto para generar un QR
 app.post('/api/auth/qr-create', async (req, res) => {
   const sessionId = require('crypto').randomBytes(16).toString('hex');
-  qrSessions.set(sessionId, {
+  qrLoginSessions.set(sessionId, {
     token: null,
     userId: null,
     confirmed: false,
     expiresAt: Date.now() + 5 * 60 * 1000, // 5 minutos
   });
   // Limpiar sesiones expiradas
-  for (const [id, s] of qrSessions.entries()) {
-    if (s.expiresAt < Date.now()) qrSessions.delete(id);
+  for (const [id, s] of qrLoginSessions.entries()) {
+    if (s.expiresAt < Date.now()) qrLoginSessions.delete(id);
   }
   res.json({
     sessionId,
@@ -1269,10 +1269,10 @@ app.post('/api/auth/qr-confirm', auth, async (req, res) => {
   const { sessionId } = req.body;
   if (!sessionId) return res.status(400).json({ message: 'sessionId requerido' });
 
-  const session = qrSessions.get(sessionId);
+  const session = qrLoginSessions.get(sessionId);
   if (!session) return res.status(404).json({ message: 'QR no encontrado o expirado' });
   if (session.expiresAt < Date.now()) {
-    qrSessions.delete(sessionId);
+    qrLoginSessions.delete(sessionId);
     return res.status(410).json({ message: 'QR expirado' });
   }
 
@@ -1286,23 +1286,23 @@ app.post('/api/auth/qr-confirm', auth, async (req, res) => {
   session.token   = pcToken;
   session.userId  = req.user.id;
   session.confirmed = true;
-  qrSessions.set(sessionId, session);
+  qrLoginSessions.set(sessionId, session);
 
   res.json({ ok: true, message: 'Sesión confirmada desde el móvil' });
 });
 
 // PC hace polling para saber si el QR fue escaneado
 app.get('/api/auth/qr-status/:sessionId', async (req, res) => {
-  const session = qrSessions.get(req.params.sessionId);
+  const session = qrLoginSessions.get(req.params.sessionId);
   if (!session) return res.json({ status: 'expired' });
   if (session.expiresAt < Date.now()) {
-    qrSessions.delete(req.params.sessionId);
+    qrLoginSessions.delete(req.params.sessionId);
     return res.json({ status: 'expired' });
   }
   if (session.confirmed) {
     const token = session.token;
     const userId = session.userId;
-    qrSessions.delete(req.params.sessionId); // Usar solo una vez
+    qrLoginSessions.delete(req.params.sessionId); // Usar solo una vez
     const { data: user } = await supabase
       .from('users').select('id, phone, full_name, avatar_url').eq('id', userId).single();
     return res.json({ status: 'confirmed', token, user });
@@ -13332,3 +13332,313 @@ app.put('/api/business/my-company/logo', auth, async (req, res) => {
 });
 
 module.exports = app;
+
+// ─────────────────────────────────────────────────────────────────────────────
+// MÓDULO FISCAL — rutas y helpers
+// ─────────────────────────────────────────────────────────────────────────────
+
+// Helper: verifica que el user_id tenga al menos uno de los roles requeridos
+// en fiscal.user_roles. Si la tabla no existe responde 403 con mensaje claro.
+async function checkFiscalRole(req, res, requiredRoles) {
+  const authH = req.headers.authorization;
+  if (!authH) { res.status(401).json({ error: 'No token' }); return false; }
+  let user;
+  try {
+    user = verifyToken(authH.split(' ')[1]);
+  } catch (e) {
+    res.status(401).json({ error: 'Token inválido' }); return false;
+  }
+  try {
+    const { data, error } = await supabase
+      .schema('fiscal')
+      .from('user_roles')
+      .select('role')
+      .eq('user_id', user.id)
+      .in('role', requiredRoles);
+    if (error) {
+      // La tabla no existe todavía
+      if (error.code === '42P01' || (error.message && error.message.includes('does not exist'))) {
+        res.status(403).json({ error: 'Módulo fiscal no configurado' }); return false;
+      }
+      throw error;
+    }
+    if (!data || data.length === 0) {
+      res.status(403).json({ error: 'Permiso insuficiente' }); return false;
+    }
+    req.user = user;
+    return true;
+  } catch (err) {
+    console.error('[FISCAL] checkFiscalRole error:', err.message);
+    res.status(500).json({ error: 'SERVER_ERROR' }); return false;
+  }
+}
+
+// Helper: inserta una fila de auditoría en fiscal.auditoria_log.
+// Tolerante a tabla ausente (42P01) y a cualquier fallo: la auditoría nunca
+// debe romper la operación de negocio que la disparó.
+async function logFiscalAudit(userId, entry) {
+  try {
+    const { error } = await supabase
+      .schema('fiscal')
+      .from('auditoria_log')
+      .insert({
+        user_id: userId || null,
+        rol: entry.rol || null,
+        area_id: entry.area_id || null,
+        empresa_id: entry.empresa_id || null,
+        accion: entry.accion,
+        tabla_afectada: entry.tabla_afectada || null,
+        registro_id: entry.registro_id || null,
+        valor_anterior: entry.valor_anterior ?? null,
+        valor_nuevo: entry.valor_nuevo ?? null,
+        resultado: entry.resultado || 'exito',
+        ip: null,
+      });
+    if (error && error.code !== '42P01' &&
+        !(error.message && error.message.includes('does not exist'))) {
+      console.error('[FISCAL] auditoria_log insert error:', error.message);
+    }
+  } catch (err) {
+    console.error('[FISCAL] logFiscalAudit error:', err.message);
+  }
+}
+
+// GET /api/fiscal/me/roles — roles del usuario autenticado
+app.get('/api/fiscal/me/roles', async (req, res) => {
+  const authH = req.headers.authorization;
+  if (!authH) return res.status(401).json({ error: 'No token' });
+  let user;
+  try {
+    user = verifyToken(authH.split(' ')[1]);
+  } catch (e) {
+    return res.status(401).json({ error: 'Token inválido' });
+  }
+  try {
+    const { data, error } = await supabase
+      .schema('fiscal')
+      .from('user_roles')
+      .select('role, area_id, empresa_id')
+      .eq('user_id', user.id);
+    if (error) {
+      if (error.code === '42P01' || (error.message && error.message.includes('does not exist'))) {
+        return res.json({ roles: [] });
+      }
+      throw error;
+    }
+    return res.json({ roles: data || [] });
+  } catch (err) {
+    console.error('[FISCAL] me/roles error:', err.message);
+    return res.status(500).json({ error: 'SERVER_ERROR' });
+  }
+});
+
+// GET /api/fiscal/admin/dashboard — contadores nacionales
+app.get('/api/fiscal/admin/dashboard', async (req, res) => {
+  const ok = await checkFiscalRole(req, res, ['fiscal_admin_central', 'fiscal_supervisor']);
+  if (!ok) return;
+  try {
+    const [
+      { count: empTotal },
+      { count: empPend },
+      { count: empVerif },
+      { count: expAbiertos },
+      { count: expResueltos },
+      { count: licEmitidas },
+      { count: pagPend },
+      { count: pagConf },
+    ] = await Promise.all([
+      supabase.schema('fiscal').from('empresas').select('*', { count: 'exact', head: true }),
+      supabase.schema('fiscal').from('empresas').select('*', { count: 'exact', head: true }).eq('estado', 'pendiente'),
+      supabase.schema('fiscal').from('empresas').select('*', { count: 'exact', head: true }).eq('estado', 'verificada'),
+      supabase.schema('fiscal').from('expedientes').select('*', { count: 'exact', head: true }).eq('estado', 'abierto'),
+      supabase.schema('fiscal').from('expedientes').select('*', { count: 'exact', head: true }).eq('estado', 'resuelto'),
+      supabase.schema('fiscal').from('licencias').select('*', { count: 'exact', head: true }),
+      supabase.schema('fiscal').from('pagos').select('*', { count: 'exact', head: true }).eq('estado', 'pendiente'),
+      supabase.schema('fiscal').from('pagos').select('*', { count: 'exact', head: true }).eq('estado', 'confirmado'),
+    ]);
+    return res.json({
+      empresas: { total: empTotal || 0, pendientes: empPend || 0, verificadas: empVerif || 0 },
+      expedientes: { abiertos: expAbiertos || 0, resueltos: expResueltos || 0 },
+      licencias: { emitidas: licEmitidas || 0 },
+      pagos: { pendientes: pagPend || 0, confirmados: pagConf || 0 },
+    });
+  } catch (err) {
+    console.error('[FISCAL] dashboard error:', err.message);
+    return res.status(500).json({ error: 'SERVER_ERROR' });
+  }
+});
+
+// GET /api/fiscal/areas — lista las 22 áreas con su unidad vinculada actual
+app.get('/api/fiscal/areas', async (req, res) => {
+  const authH = req.headers.authorization;
+  if (!authH) return res.status(401).json({ error: 'No token' });
+  try {
+    verifyToken(authH.split(' ')[1]);
+  } catch (e) {
+    return res.status(401).json({ error: 'Token inválido' });
+  }
+  try {
+    const { data, error } = await supabase
+      .schema('fiscal')
+      .from('areas')
+      .select('id, numero, nombre, estado, unidad_vinculada_id')
+      .order('numero', { ascending: true });
+    if (error) throw error;
+    return res.json({ areas: data || [] });
+  } catch (err) {
+    console.error('[FISCAL] areas GET error:', err.message);
+    return res.status(500).json({ error: 'SERVER_ERROR' });
+  }
+});
+
+// PUT /api/fiscal/areas/:id — inserta nueva fila en area_unidades (historial inmutable)
+app.put('/api/fiscal/areas/:id', async (req, res) => {
+  const ok = await checkFiscalRole(req, res, ['fiscal_admin_central']);
+  if (!ok) return;
+  const { id } = req.params;
+  const { nombre_unidad, tipo, responsable } = req.body;
+  if (!nombre_unidad) return res.status(400).json({ error: 'nombre_unidad requerido' });
+  try {
+    const { data: fila, error: insErr } = await supabase
+      .schema('fiscal')
+      .from('area_unidades')
+      .insert({ area_id: id, nombre_unidad, tipo: tipo || null, responsable: responsable || null, created_by: req.user.id })
+      .select()
+      .single();
+    if (insErr) throw insErr;
+    // Actualizar el campo unidad_vinculada_id en la tabla areas para reflejar la última
+    await supabase.schema('fiscal').from('areas').update({ unidad_vinculada_id: fila.id }).eq('id', id);
+    await logFiscalAudit(req.user.id, {
+      accion: 'area_vincular_unidad',
+      tabla_afectada: 'area_unidades',
+      registro_id: fila.id,
+      area_id: id,
+      valor_nuevo: { nombre_unidad, tipo: tipo || null, responsable: responsable || null },
+    });
+    const { data: area } = await supabase.schema('fiscal').from('areas').select('*').eq('id', id).single();
+    return res.json({ area: area || { id } });
+  } catch (err) {
+    console.error('[FISCAL] areas PUT error:', err.message);
+    return res.status(500).json({ error: 'SERVER_ERROR', message: err.message });
+  }
+});
+
+// GET /api/fiscal/areas/:id/historial — todas las filas de area_unidades para esa área
+app.get('/api/fiscal/areas/:id/historial', async (req, res) => {
+  const authH = req.headers.authorization;
+  if (!authH) return res.status(401).json({ error: 'No token' });
+  try {
+    verifyToken(authH.split(' ')[1]);
+  } catch (e) {
+    return res.status(401).json({ error: 'Token inválido' });
+  }
+  try {
+    const { data, error } = await supabase
+      .schema('fiscal')
+      .from('area_unidades')
+      .select('id, nombre_unidad, tipo, responsable, created_at, created_by')
+      .eq('area_id', req.params.id)
+      .order('created_at', { ascending: false });
+    if (error) throw error;
+    return res.json({ historial: data || [] });
+  } catch (err) {
+    console.error('[FISCAL] areas historial error:', err.message);
+    return res.status(500).json({ error: 'SERVER_ERROR' });
+  }
+});
+
+// GET /api/fiscal/unidades — listar unidades administrativas
+app.get('/api/fiscal/unidades', async (req, res) => {
+  const authH = req.headers.authorization;
+  if (!authH) return res.status(401).json({ error: 'No token' });
+  try {
+    verifyToken(authH.split(' ')[1]);
+  } catch (e) {
+    return res.status(401).json({ error: 'Token inválido' });
+  }
+  try {
+    const { data, error } = await supabase
+      .schema('fiscal')
+      .from('unidades_administrativas')
+      .select('*')
+      .order('nombre', { ascending: true });
+    if (error) throw error;
+    return res.json({ unidades: data || [] });
+  } catch (err) {
+    console.error('[FISCAL] unidades GET error:', err.message);
+    return res.status(500).json({ error: 'SERVER_ERROR' });
+  }
+});
+
+// POST /api/fiscal/unidades — crear unidad administrativa
+app.post('/api/fiscal/unidades', async (req, res) => {
+  const ok = await checkFiscalRole(req, res, ['fiscal_admin_central']);
+  if (!ok) return;
+  const { nombre, tipo, area_id, responsable, estado } = req.body;
+  if (!nombre) return res.status(400).json({ error: 'nombre requerido' });
+  try {
+    const { data, error } = await supabase
+      .schema('fiscal')
+      .from('unidades_administrativas')
+      .insert({
+        nombre,
+        tipo: tipo || null,
+        area_id: area_id || null,
+        responsable: responsable || null,
+        estado: estado || 'activa',
+        created_at: new Date().toISOString(),
+        updated_at: new Date().toISOString(),
+      })
+      .select()
+      .single();
+    if (error) throw error;
+    await logFiscalAudit(req.user.id, {
+      accion: 'unidad_crear',
+      tabla_afectada: 'unidades_administrativas',
+      registro_id: data ? data.id : null,
+      area_id: area_id || null,
+      valor_nuevo: { nombre, tipo: tipo || null, responsable: responsable || null, estado: estado || 'activa' },
+    });
+    return res.status(201).json({ unidad: data });
+  } catch (err) {
+    console.error('[FISCAL] unidades POST error:', err.message);
+    return res.status(500).json({ error: 'SERVER_ERROR', message: err.message });
+  }
+});
+
+// PUT /api/fiscal/unidades/:id — actualizar unidad administrativa
+app.put('/api/fiscal/unidades/:id', async (req, res) => {
+  const ok = await checkFiscalRole(req, res, ['fiscal_admin_central']);
+  if (!ok) return;
+  const { id } = req.params;
+  const { nombre, tipo, area_id, responsable, estado } = req.body;
+  const updates = {};
+  if (nombre !== undefined) updates.nombre = nombre;
+  if (tipo !== undefined) updates.tipo = tipo;
+  if (area_id !== undefined) updates.area_id = area_id;
+  if (responsable !== undefined) updates.responsable = responsable;
+  if (estado !== undefined) updates.estado = estado;
+  updates.updated_at = new Date().toISOString();
+  try {
+    const { data, error } = await supabase
+      .schema('fiscal')
+      .from('unidades_administrativas')
+      .update(updates)
+      .eq('id', id)
+      .select()
+      .single();
+    if (error) throw error;
+    if (!data) return res.status(404).json({ error: 'NOT_FOUND' });
+    await logFiscalAudit(req.user.id, {
+      accion: 'unidad_actualizar',
+      tabla_afectada: 'unidades_administrativas',
+      registro_id: id,
+      area_id: updates.area_id ?? null,
+      valor_nuevo: updates,
+    });
+    return res.json({ unidad: data });
+  } catch (err) {
+    console.error('[FISCAL] unidades PUT error:', err.message);
+    return res.status(500).json({ error: 'SERVER_ERROR', message: err.message });
+  }
+});
