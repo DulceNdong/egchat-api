@@ -14579,6 +14579,40 @@ app.get('/api/fiscal/expedientes/:id', async (req, res) => {
     return fiscalMissingResponse(res, err);
   }
 });
+// GET /api/fiscal/expedientes/:id/historial — línea de tiempo del expediente.
+app.get('/api/fiscal/expedientes/:id/historial', async (req, res) => {
+  const ctx = await fiscalAuthContext(req, res);
+  if (!ctx) return;
+  const { id } = req.params;
+  try {
+    // Verificar acceso al expediente.
+    const { data: exp, error: expErr } = await supabase
+      .schema('fiscal')
+      .from('expedientes')
+      .select('id, area_id, empresa_id')
+      .eq('id', id)
+      .single();
+    if (expErr) {
+      if (fiscalTableMissing(expErr)) return res.status(403).json({ error: 'Módulo fiscal no configurado' });
+      throw expErr;
+    }
+    if (!exp || !fiscalRowVisible(ctx, exp)) return res.status(404).json({ error: 'NOT_FOUND' });
+    const { data: rows, error: histErr } = await supabase
+      .schema('fiscal')
+      .from('expediente_historial')
+      .select('*')
+      .eq('expediente_id', id)
+      .order('created_at', { ascending: false });
+    if (histErr) {
+      if (fiscalTableMissing(histErr)) return res.json({ historial: [] });
+      throw histErr;
+    }
+    return res.json({ historial: rows || [] });
+  } catch (err) {
+    console.error('[FISCAL] expediente historial error:', err.message);
+    return res.status(500).json({ error: 'SERVER_ERROR', message: err.message });
+  }
+});
 // POST /api/fiscal/expedientes — apertura de expediente (central o dept del área).
 app.post('/api/fiscal/expedientes', async (req, res) => {
   const ctx = await fiscalAuthContext(req, res);
@@ -14752,6 +14786,29 @@ app.post('/api/fiscal/licencias', async (req, res) => {
     return res.status(500).json({ error: 'SERVER_ERROR', message: err.message });
   }
 });
+// GET /api/fiscal/licencias/:id — ficha individual.
+app.get('/api/fiscal/licencias/:id', async (req, res) => {
+  const ctx = await fiscalAuthContext(req, res);
+  if (!ctx) return;
+  const { id } = req.params;
+  try {
+    const { data, error } = await supabase
+      .schema('fiscal')
+      .from('licencias')
+      .select('*')
+      .eq('id', id)
+      .single();
+    if (error) {
+      if (fiscalTableMissing(error)) return res.status(403).json({ error: 'Módulo fiscal no configurado' });
+      throw error;
+    }
+    if (!data || !fiscalRowVisible(ctx, data)) return res.status(404).json({ error: 'NOT_FOUND' });
+    return res.json({ licencia: data });
+  } catch (err) {
+    console.error('[FISCAL] licencias GET/:id error:', err.message);
+    return res.status(500).json({ error: 'SERVER_ERROR', message: err.message });
+  }
+});
 // PUT /api/fiscal/licencias/:id — actualización (central o dept del área).
 app.put('/api/fiscal/licencias/:id', async (req, res) => {
   const ctx = await fiscalAuthContext(req, res);
@@ -14814,6 +14871,124 @@ app.get('/api/fiscal/inspecciones', async (req, res) => {
     return res.json({ inspecciones: rows });
   } catch (err) {
     return fiscalMissingResponse(res, err);
+  }
+});
+// GET /api/fiscal/inspecciones/:id — ficha individual.
+app.get('/api/fiscal/inspecciones/:id', async (req, res) => {
+  const ctx = await fiscalAuthContext(req, res);
+  if (!ctx) return;
+  const { id } = req.params;
+  try {
+    const { data, error } = await supabase
+      .schema('fiscal')
+      .from('inspecciones')
+      .select('*')
+      .eq('id', id)
+      .single();
+    if (error) {
+      if (fiscalTableMissing(error)) return res.status(403).json({ error: 'Módulo fiscal no configurado' });
+      throw error;
+    }
+    if (!data || !fiscalRowVisible(ctx, data)) return res.status(404).json({ error: 'NOT_FOUND' });
+    return res.json({ inspeccion: data });
+  } catch (err) {
+    console.error('[FISCAL] inspecciones GET/:id error:', err.message);
+    return res.status(500).json({ error: 'SERVER_ERROR', message: err.message });
+  }
+});
+// POST /api/fiscal/inspecciones — programación de inspección (central o dept del área).
+app.post('/api/fiscal/inspecciones', async (req, res) => {
+  const ctx = await fiscalAuthContext(req, res);
+  if (!ctx) return;
+  const b = req.body || {};
+  const empresaId = String(b.empresa_id || '');
+  const areaId = String(b.area_id || '');
+  const fechaProgramada = String(b.fecha_programada || '').trim();
+  if (!empresaId) return res.status(400).json({ error: 'empresa_id requerido' });
+  if (!areaId) return res.status(400).json({ error: 'area_id requerido' });
+  if (!fechaProgramada) return res.status(400).json({ error: 'fecha_programada requerida' });
+  if (!ctx.isAdmin && !ctx.areaIds.includes(areaId)) {
+    return res.status(403).json({ error: 'Permiso insuficiente' });
+  }
+  const now = new Date().toISOString();
+  const payload = {
+    empresa_id: empresaId,
+    area_id: areaId,
+    inspector_id: b.inspector_id || null,
+    fecha_programada: fechaProgramada,
+    fecha_realizada: null,
+    estado: 'programada',
+    observaciones: b.observaciones || null,
+    resultado: null,
+    created_at: now,
+    updated_at: now,
+  };
+  try {
+    const { data, error } = await supabase
+      .schema('fiscal')
+      .from('inspecciones')
+      .insert(payload)
+      .select()
+      .single();
+    if (error) {
+      if (fiscalTableMissing(error)) return res.status(403).json({ error: 'Módulo fiscal no configurado' });
+      throw error;
+    }
+    await logFiscalAudit(req.user.id, {
+      accion: 'inspeccion_crear', tabla_afectada: 'inspecciones',
+      registro_id: data ? data.id : null, area_id: areaId, empresa_id: empresaId,
+      valor_nuevo: payload,
+    });
+    return res.status(201).json({ inspeccion: data });
+  } catch (err) {
+    console.error('[FISCAL] inspecciones POST error:', err.message);
+    return res.status(500).json({ error: 'SERVER_ERROR', message: err.message });
+  }
+});
+// PUT /api/fiscal/inspecciones/:id — actualización (realizada, observaciones, incidencia).
+app.put('/api/fiscal/inspecciones/:id', async (req, res) => {
+  const ctx = await fiscalAuthContext(req, res);
+  if (!ctx) return;
+  const { id } = req.params;
+  const b = req.body || {};
+  const updatableFields = ['estado', 'fecha_realizada', 'observaciones', 'resultado', 'inspector_id'];
+  const updates = { updated_at: new Date().toISOString() };
+  updatableFields.forEach(k => {
+    if (b[k] !== undefined) updates[k] = b[k] === null ? null : b[k];
+  });
+  try {
+    const { data: prev, error } = await supabase
+      .schema('fiscal')
+      .from('inspecciones')
+      .select('*')
+      .eq('id', id)
+      .single();
+    if (error) {
+      if (fiscalTableMissing(error)) return res.status(403).json({ error: 'Módulo fiscal no configurado' });
+      throw error;
+    }
+    if (!prev || !fiscalRowVisible(ctx, prev)) return res.status(404).json({ error: 'NOT_FOUND' });
+    if (!ctx.isAdmin && !ctx.areaIds.includes(prev.area_id)) {
+      return res.status(403).json({ error: 'Permiso insuficiente' });
+    }
+    const { data, error: updErr } = await supabase
+      .schema('fiscal')
+      .from('inspecciones')
+      .update(updates)
+      .eq('id', id)
+      .select()
+      .single();
+    if (updErr) throw updErr;
+    if (!data) return res.status(404).json({ error: 'NOT_FOUND' });
+    await logFiscalAudit(req.user.id, {
+      accion: 'inspeccion_actualizar', tabla_afectada: 'inspecciones',
+      registro_id: id, area_id: prev.area_id, empresa_id: prev.empresa_id,
+      valor_anterior: { estado: prev.estado }, valor_nuevo: updates,
+    });
+    return res.json({ inspeccion: data });
+  } catch (err) {
+    console.error('[FISCAL] inspecciones PUT error:', err.message);
+    return res.status(500).json({ error: 'SERVER_ERROR', message: err.message });
   }
 });
 // GET /api/fiscal/tasas — catálogo tarifario del área visible.
@@ -15028,6 +15203,32 @@ app.get('/api/fiscal/pagos', async (req, res) => {
     return res.json({ pagos: rows, total: rows.length });
   } catch (err) {
     return fiscalMissingResponse(res, err);
+  }
+});
+// GET /api/fiscal/documentos/upload-url — URL firmada de Supabase Storage para subir un documento.
+// Devuelve {stub:true} si el bucket no está configurado; nunca inventa URLs ni confirma uploads.
+app.get('/api/fiscal/documentos/upload-url', async (req, res) => {
+  const ctx = await fiscalAuthContext(req, res);
+  if (!ctx) return;
+  const { empresa_id } = req.query;
+  if (!empresa_id) return res.status(400).json({ error: 'empresa_id requerido' });
+  // Verificar acceso a la empresa.
+  if (!ctx.isAdmin && !ctx.empresaIds.includes(String(empresa_id))) {
+    return res.status(403).json({ error: 'Permiso insuficiente' });
+  }
+  try {
+    const fileName = `${empresa_id}/${Date.now()}-documento`;
+    const { data, error } = await supabase
+      .storage
+      .from('fiscal-documentos')
+      .createSignedUploadUrl(fileName);
+    if (error) {
+      // El bucket no existe o no está configurado: devolver stub tolerante.
+      return res.json({ error: 'storage_not_configured', stub: true });
+    }
+    return res.json({ url: data.signedUrl });
+  } catch (err) {
+    return res.json({ error: 'storage_not_configured', stub: true });
   }
 });
 // GET /api/fiscal/documentos — documentos de las empresas visibles.
