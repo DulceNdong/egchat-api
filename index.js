@@ -13649,8 +13649,10 @@ const FISCAL_DEPT_ROLES = ['fiscal_admin_dept', 'fiscal_director_dept', 'fiscal_
 const FISCAL_EMPRESA_ROLES = ['fiscal_admin_empresa', 'fiscal_empleado_empresa'];
 
 function fiscalTableMissing(error) {
-  return !!error && (error.code === '42P01' ||
-    (error.message && error.message.includes('does not exist')));
+  if (!error) return false;
+  if (error.code === '42P01' || error.code === 'PGRST205') return true;
+  const m = error.message || '';
+  return m.includes('does not exist') || m.includes('schema cache');
 }
 
 // Sanea el valor de entrada para filtros ilike (quita comodines SQL).
@@ -14133,5 +14135,984 @@ app.put('/api/fiscal/empresas/:id/sucursales/:sid', async (req, res) => {
   } catch (err) {
     console.error('[FISCAL] sucursales PUT error:', err.message);
     return res.status(500).json({ error: 'SERVER_ERROR', message: err.message });
+  }
+});
+
+// ── Fase portales: dashboards departamental/empresarial y relaciones ──────────
+function fiscalAreaAllowed(req, res, areaId) {
+  return fiscalAuthContext(req, res).then(ctx => {
+    if (!ctx) return null;
+    if (!ctx.isAdmin && !ctx.areaIds.includes(areaId)) {
+      res.status(403).json({ error: 'Permiso insuficiente' });
+      return null;
+    }
+    return ctx;
+  });
+}
+function fiscalEmpresaAllowed(req, res, empresaId) {
+  return fiscalAuthContext(req, res).then(ctx => {
+    if (!ctx) return null;
+    if (!ctx.isAdmin && !ctx.empresaIds.includes(empresaId)) {
+      res.status(403).json({ error: 'Permiso insuficiente' });
+      return null;
+    }
+    return ctx;
+  });
+}
+// Helper: count tolerante (tabla ausente → 0) con filtros eq simples.
+async function fiscalCountSafe(table, eqFilters) {
+  try {
+    let q = supabase.schema('fiscal').from(table).select('*', { count: 'exact', head: true });
+    Object.entries(eqFilters || {}).forEach(([col, val]) => { q = q.eq(col, val); });
+    const { count, error } = await q;
+    if (error) {
+      if (fiscalTableMissing(error)) return 0;
+      throw error;
+    }
+    return count || 0;
+  } catch (err) {
+    console.error('[FISCAL] ' + table + ' count error:', err.message);
+    return 0;
+  }
+}
+// GET /api/fiscal/departamento/:areaId/dashboard — contadores del área.
+// Guard: admin central o rol departamental con ese area_id.
+app.get('/api/fiscal/departamento/:areaId/dashboard', async (req, res) => {
+  const ctx = await fiscalAreaAllowed(req, res, req.params.areaId);
+  if (!ctx) return;
+  const areaId = req.params.areaId;
+  try {
+    const { data: areaRow, error: areaErr } = await supabase
+      .schema('fiscal').from('areas').select('id, numero, nombre').eq('id', areaId).single();
+    if (areaErr) {
+      if (fiscalTableMissing(areaErr)) return res.status(403).json({ error: 'Módulo fiscal no configurado' });
+      throw areaErr;
+    }
+    if (!areaRow) return res.status(404).json({ error: 'NOT_FOUND' });
+    // Empresas relacionadas (vía empresa_areas) y su desglose por estado.
+    let relacionadas = 0, pendientes = 0, verificadas = 0;
+    const { data: relRows, error: relErr } = await supabase
+      .schema('fiscal').from('empresa_areas').select('empresa_id').eq('area_id', areaId);
+    if (relErr && !fiscalTableMissing(relErr)) throw relErr;
+    const empresaIds = Array.from(new Set((relRows || []).map(r => r.empresa_id).filter(Boolean)));
+    relacionadas = empresaIds.length;
+    if (empresaIds.length) {
+      const { data: empRows, error: empErr } = await supabase
+        .schema('fiscal').from('empresas').select('estado').in('id', empresaIds);
+      if (empErr && !fiscalTableMissing(empErr)) throw empErr;
+      (empRows || []).forEach(e => {
+        if (e.estado === 'pendiente') pendientes += 1;
+        else if (e.estado === 'verificada') verificadas += 1;
+      });
+    }
+    const ahora = new Date();
+    const horizonte = new Date(ahora.getTime() + 90 * 24 * 60 * 60 * 1000).toISOString();
+    let licPorCaducar = 0;
+    try {
+      const { count, error } = await supabase.schema('fiscal').from('licencias')
+        .select('*', { count: 'exact', head: true })
+        .eq('area_id', areaId)
+        .not('fecha_vencimiento', 'is', null)
+        .lte('fecha_vencimiento', horizonte);
+      if (error && !fiscalTableMissing(error)) throw error;
+      licPorCaducar = count || 0;
+    } catch (err) {
+      console.error('[FISCAL] licencias por caducar error:', err.message);
+    }
+    // Pagos del área: liquidaciones del área → pagos asociados.
+    let pagPend = 0, pagConf = 0;
+    try {
+      const { data: liqRows, error: liqErr } = await supabase
+        .schema('fiscal').from('liquidaciones').select('id').eq('area_id', areaId);
+      if (liqErr && !fiscalTableMissing(liqErr)) throw liqErr;
+      const liqIds = (liqRows || []).map(r => r.id);
+      if (liqIds.length) {
+        const [{ count: c1 }, { count: c2 }] = await Promise.all([
+          supabase.schema('fiscal').from('pagos').select('*', { count: 'exact', head: true })
+            .in('liquidacion_id', liqIds).eq('estado', 'pendiente'),
+          supabase.schema('fiscal').from('pagos').select('*', { count: 'exact', head: true })
+            .in('liquidacion_id', liqIds).eq('estado', 'confirmado'),
+        ]);
+        pagPend = c1 || 0; pagConf = c2 || 0;
+      }
+    } catch (err) {
+      console.error('[FISCAL] pagos dept error:', err.message);
+    }
+    const [
+      expAbiertos, expPendientes, expResueltos, licEmitidas, tasLiquidadas,
+    ] = await Promise.all([
+      fiscalCountSafe('expedientes', { area_id: areaId, estado: 'abierto' }),
+      fiscalCountSafe('expedientes', { area_id: areaId, estado: 'pendiente' }),
+      fiscalCountSafe('expedientes', { area_id: areaId, estado: 'resuelto' }),
+      fiscalCountSafe('licencias', { area_id: areaId }),
+      fiscalCountSafe('liquidaciones', { area_id: areaId }),
+    ]);
+    return res.json({
+      area: { id: areaRow.id, numero: areaRow.numero, nombre: areaRow.nombre },
+      empresas: { relacionadas, pendientes, verificadas },
+      expedientes: { abiertos: expAbiertos, pendientes: expPendientes, resueltos: expResueltos },
+      licencias: { emitidas: licEmitidas, por_caducar: licPorCaducar },
+      tasas: { liquidadas: tasLiquidadas },
+      pagos: { pendientes: pagPend, confirmados: pagConf },
+    });
+  } catch (err) {
+    console.error('[FISCAL] dept dashboard error:', err.message);
+    return res.status(500).json({ error: 'SERVER_ERROR', message: err.message });
+  }
+});
+// GET /api/fiscal/empresa/:empresaId/dashboard — resumen del portal empresarial.
+// Guard: admin central o rol de empresa con ese empresa_id.
+app.get('/api/fiscal/empresa/:empresaId/dashboard', async (req, res) => {
+  const ctx = await fiscalEmpresaAllowed(req, res, req.params.empresaId);
+  if (!ctx) return;
+  const empresaId = req.params.empresaId;
+  try {
+    const { data: empresa, error } = await supabase
+      .schema('fiscal').from('empresas').select('*').eq('id', empresaId).single();
+    if (error) {
+      if (fiscalTableMissing(error)) return res.status(403).json({ error: 'Módulo fiscal no configurado' });
+      throw error;
+    }
+    if (!empresa) return res.status(404).json({ error: 'NOT_FOUND' });
+    const ahora = new Date().toISOString();
+    const [
+      expTotal, expAbiertos, licTotal, licActivas, liqTotal, liqPendientes,
+    ] = await Promise.all([
+      fiscalCountSafe('expedientes', { empresa_id: empresaId }),
+      fiscalCountSafe('expedientes', { empresa_id: empresaId, estado: 'abierto' }),
+      fiscalCountSafe('licencias', { empresa_id: empresaId }),
+      fiscalCountSafe('licencias', { empresa_id: empresaId, estado: 'activa' }),
+      fiscalCountSafe('liquidaciones', { empresa_id: empresaId }),
+      fiscalCountSafe('liquidaciones', { empresa_id: empresaId, estado: 'pendiente' }),
+    ]);
+    return res.json({
+      empresa,
+      expedientes: { total: expTotal, abiertos: expAbiertos },
+      licencias: { total: licTotal, activas: licActivas },
+      liquidaciones: { total: liqTotal, pendientes: liqPendientes },
+    });
+  } catch (err) {
+    console.error('[FISCAL] empresa dashboard error:', err.message);
+    return res.status(500).json({ error: 'SERVER_ERROR', message: err.message });
+  }
+});
+// GET /api/fiscal/relaciones — listado de relaciones empresa↔área con
+// aislamiento: admin ve todo, dept solo sus áreas, empresa solo sus empresas.
+app.get('/api/fiscal/relaciones', async (req, res) => {
+  const ctx = await fiscalAuthContext(req, res);
+  if (!ctx) return;
+  const { area_id, empresa_id } = req.query;
+  try {
+    const { data, error } = await supabase
+      .schema('fiscal').from('empresa_areas').select('*');
+    if (error) {
+      if (fiscalTableMissing(error)) return res.json({ relaciones: [], total: 0 });
+      throw error;
+    }
+    let rows = data || [];
+    if (!ctx.isAdmin) {
+      if (ctx.areaIds.length && !ctx.empresaIds.length) {
+        rows = rows.filter(r => ctx.areaIds.includes(r.area_id));
+      } else if (ctx.empresaIds.length && !ctx.areaIds.length) {
+        rows = rows.filter(r => ctx.empresaIds.includes(r.empresa_id));
+      } else {
+        rows = rows.filter(r => ctx.areaIds.includes(r.area_id) || ctx.empresaIds.includes(r.empresa_id));
+      }
+    }
+    if (area_id) rows = rows.filter(r => r.area_id === area_id);
+    if (empresa_id) rows = rows.filter(r => r.empresa_id === empresa_id);
+    // Enriquecer con nombres de empresa y área.
+    const empIds = Array.from(new Set(rows.map(r => r.empresa_id).filter(Boolean)));
+    const areaIds = Array.from(new Set(rows.map(r => r.area_id).filter(Boolean)));
+    const [empMap, areaMap] = await Promise.all([
+      empIds.length ? supabase.schema('fiscal').from('empresas').select('id, razon_social').in('id', empIds) : Promise.resolve({ data: [] }),
+      areaIds.length ? supabase.schema('fiscal').from('areas').select('id, numero, nombre').in('id', areaIds) : Promise.resolve({ data: [] }),
+    ]);
+    const empresasIdx = {};
+    ((empMap && empMap.data) || []).forEach(e => { empresasIdx[e.id] = e.razon_social; });
+    const areasIdx = {};
+    ((areaMap && areaMap.data) || []).forEach(a => { areasIdx[a.id] = a; });
+    const relaciones = rows.map(r => ({
+      ...r,
+      empresa_nombre: empresasIdx[r.empresa_id] || null,
+      area_numero: areasIdx[r.area_id] ? areasIdx[r.area_id].numero : null,
+      area_nombre: areasIdx[r.area_id] ? areasIdx[r.area_id].nombre : null,
+    }));
+    return res.json({ relaciones, total: relaciones.length });
+  } catch (err) {
+    console.error('[FISCAL] relaciones GET error:', err.message);
+    return res.status(500).json({ error: 'SERVER_ERROR', message: err.message });
+  }
+});
+// GET /api/fiscal/relaciones/sugerencias?empresa_id= — áreas candidatas por
+// coincidencia de palabras clave del nombre del área contra la actividad de la
+// empresa. Solo lectura: no escribe nada ni vincula automáticamente.
+app.get('/api/fiscal/relaciones/sugerencias', async (req, res) => {
+  const ctx = await fiscalAuthContext(req, res);
+  if (!ctx) return;
+  if (!ctx.isAdmin && !ctx.areaIds.length) {
+    return res.status(403).json({ error: 'Permiso insuficiente' });
+  }
+  const empresaId = String(req.query.empresa_id || '');
+  if (!empresaId) return res.status(400).json({ error: 'empresa_id requerido' });
+  try {
+    const { data: empresa, error: empErr } = await supabase
+      .schema('fiscal').from('empresas')
+      .select('razon_social, actividad_principal, actividades_secundarias')
+      .eq('id', empresaId).single();
+    if (empErr) {
+      if (fiscalTableMissing(empErr)) return res.status(403).json({ error: 'Módulo fiscal no configurado' });
+      throw empErr;
+    }
+    if (!empresa) return res.status(404).json({ error: 'NOT_FOUND' });
+    const { data: areaRows, error: areaErr } = await supabase
+      .schema('fiscal').from('areas').select('id, numero, nombre').order('numero', { ascending: true });
+    if (areaErr) {
+      if (fiscalTableMissing(areaErr)) return res.status(403).json({ error: 'Módulo fiscal no configurado' });
+      throw areaErr;
+    }
+    const normaliza = s => String(s || '').toLowerCase()
+      .normalize('NFD').replace(/[\u0300-\u036f]/g, '')
+      .replace(/[^a-z0-9áéíóúñç\s]/g, ' ');
+    const secundarias = Array.isArray(empresa.actividades_secundarias)
+      ? empresa.actividades_secundarias.join(' ') : String(empresa.actividades_secundarias || '');
+    const pajar = normaliza([empresa.actividad_principal, secundarias].filter(Boolean).join(' '));
+    const palabras = pajar.split(/\s+/).filter(Boolean);
+    const contiene = w => palabras.indexOf(w) >= 0 || palabras.indexOf(w.replace(/s$/, '')) >= 0;
+    const sugerencias = [];
+    (areaRows || []).forEach(a => {
+      if (!ctx.isAdmin && !ctx.areaIds.includes(a.id)) return;
+      const tokens = normaliza(a.nombre).split(/\s+/)
+        .filter(w => w.length >= 4)
+        .filter(w => !['nacional', 'general', 'administracion', 'direccion'].includes(w));
+      const unicos = Array.from(new Set(tokens));
+      const aciertos = unicos.filter(contiene);
+      if (aciertos.length) {
+        sugerencias.push({
+          area_id: a.id,
+          area_nombre: a.numero + '. ' + a.nombre,
+          motivo: 'Coincide con: ' + aciertos.slice(0, 3).join(', '),
+        });
+      }
+    });
+    return res.json({ sugerencias });
+  } catch (err) {
+    console.error('[FISCAL] sugerencias error:', err.message);
+    return res.status(500).json({ error: 'SERVER_ERROR', message: err.message });
+  }
+});
+// POST /api/fiscal/relaciones — vincula una empresa a un área.
+// Guard: admin central o rol departamental del área destino (nunca auto-vincula).
+app.post('/api/fiscal/relaciones', async (req, res) => {
+  const ctx = await fiscalAuthContext(req, res);
+  if (!ctx) return;
+  const b = req.body || {};
+  const empresaId = String(b.empresa_id || '');
+  const areaId = String(b.area_id || '');
+  if (!empresaId) return res.status(400).json({ error: 'empresa_id requerido' });
+  if (!areaId) return res.status(400).json({ error: 'area_id requerido' });
+  if (!ctx.isAdmin && !ctx.areaIds.includes(areaId)) {
+    return res.status(403).json({ error: 'Permiso insuficiente' });
+  }
+  const rol = ctx.roles.find(r => ctx.isAdmin
+    ? FISCAL_ADMIN_ROLES.includes(r.role)
+    : (FISCAL_DEPT_ROLES.includes(r.role) && r.area_id === areaId));
+  try {
+    const [{ data: emp }, { data: area }] = await Promise.all([
+      supabase.schema('fiscal').from('empresas').select('id').eq('id', empresaId).limit(1),
+      supabase.schema('fiscal').from('areas').select('id').eq('id', areaId).limit(1),
+    ]);
+    if (!emp || !emp.length) return res.status(404).json({ error: 'Empresa no encontrada' });
+    if (!area || !area.length) return res.status(404).json({ error: 'Área no encontrada' });
+    const duplicado = await supabase
+      .schema('fiscal').from('empresa_areas')
+      .select('id').eq('empresa_id', empresaId).eq('area_id', areaId).limit(1);
+    if (duplicado.data && duplicado.data.length) {
+      return res.status(409).json({ error: 'La empresa ya está vinculada a esa área' });
+    }
+    const now = new Date().toISOString();
+    const payload = {
+      empresa_id: empresaId,
+      area_id: areaId,
+      motivo: b.motivo || null,
+      tipo: b.tipo || null,
+      estado: b.estado || 'activa',
+      responsable: b.responsable || null,
+      fecha_desde: b.fecha_desde || now,
+      fecha_hasta: b.fecha_hasta || null,
+      created_at: now,
+      updated_at: now,
+    };
+    const { data, error } = await supabase
+      .schema('fiscal').from('empresa_areas').insert(payload).select().single();
+    if (error) {
+      if (fiscalTableMissing(error)) return res.status(403).json({ error: 'Módulo fiscal no configurado' });
+      throw error;
+    }
+    await logFiscalAudit(req.user.id, {
+      accion: 'relacion_crear', tabla_afectada: 'empresa_areas',
+      registro_id: data ? data.id : null, area_id: areaId, empresa_id: empresaId,
+      rol: rol ? rol.role : null, valor_nuevo: payload,
+    });
+    return res.status(201).json({ relacion: data });
+  } catch (err) {
+    console.error('[FISCAL] relaciones POST error:', err.message);
+    return res.status(500).json({ error: 'SERVER_ERROR', message: err.message });
+  }
+});
+// PUT /api/fiscal/relaciones/:id — actualiza motivo/tipo/estado/vigencia.
+// Guard: admin central o rol departamental del área de la relación.
+app.put('/api/fiscal/relaciones/:id', async (req, res) => {
+  const ctx = await fiscalAuthContext(req, res);
+  if (!ctx) return;
+  const { id } = req.params;
+  const b = req.body || {};
+  try {
+    const { data: prev, error: prevErr } = await supabase
+      .schema('fiscal').from('empresa_areas').select('*').eq('id', id).single();
+    if (prevErr) {
+      if (fiscalTableMissing(prevErr)) return res.status(403).json({ error: 'Módulo fiscal no configurado' });
+      throw prevErr;
+    }
+    if (!prev) return res.status(404).json({ error: 'NOT_FOUND' });
+    if (!ctx.isAdmin && !ctx.areaIds.includes(prev.area_id)) {
+      return res.status(403).json({ error: 'Permiso insuficiente' });
+    }
+    const updates = { updated_at: new Date().toISOString() };
+    ['motivo', 'tipo', 'estado', 'responsable', 'fecha_desde', 'fecha_hasta'].forEach(k => {
+      if (b[k] !== undefined) updates[k] = b[k] === null ? null : String(b[k]);
+    });
+    const anterior = {};
+    Object.keys(updates).forEach(k => { if (k !== 'updated_at') anterior[k] = prev[k]; });
+    const { data, error } = await supabase
+      .schema('fiscal').from('empresa_areas').update(updates).eq('id', id).select().single();
+    if (error) throw error;
+    if (!data) return res.status(404).json({ error: 'NOT_FOUND' });
+    const rol = ctx.roles.find(r => ctx.isAdmin
+      ? FISCAL_ADMIN_ROLES.includes(r.role)
+      : (FISCAL_DEPT_ROLES.includes(r.role) && r.area_id === prev.area_id));
+    await logFiscalAudit(req.user.id, {
+      accion: 'relacion_actualizar', tabla_afectada: 'empresa_areas',
+      registro_id: id, area_id: prev.area_id, empresa_id: prev.empresa_id,
+      rol: rol ? rol.role : null, valor_anterior: anterior, valor_nuevo: updates,
+    });
+    return res.json({ relacion: data });
+  } catch (err) {
+    console.error('[FISCAL] relaciones PUT error:', err.message);
+    return res.status(500).json({ error: 'SERVER_ERROR', message: err.message });
+  }
+});
+
+// ── FASE PORTALES: expedientes, licencias, inspecciones, tasas,
+//    liquidaciones, pagos, documentos y notificaciones ─────────────
+// Helper: lectura completa de una tabla fiscal (403 si falta el módulo).
+async function fiscalListAll(table, orderCol) {
+  const { data, error } = await supabase
+    .schema('fiscal')
+    .from(table)
+    .select('*')
+    .order(orderCol || 'created_at', { ascending: false });
+  if (error) {
+    const err = new Error(error.message || 'fiscal read error');
+    err.fiscalMissing = fiscalTableMissing(error);
+    err.code = error.code;
+    throw err;
+  }
+  return data || [];
+}
+// Helper: ¿el contexto puede ver una fila con area_id/empresa_id?
+function fiscalRowVisible(ctx, row) {
+  if (ctx.isAdmin) return true;
+  if (row.area_id && ctx.areaIds.includes(row.area_id)) return true;
+  if (row.empresa_id && ctx.empresaIds.includes(row.empresa_id)) return true;
+  return false;
+}
+// Helper: ids de áreas vinculadas a las empresas visibles del contexto.
+async function fiscalVisibleAreaIds(ctx) {
+  if (ctx.isAdmin) return null;
+  const ids = new Set(ctx.areaIds);
+  if (ctx.empresaIds.length) {
+    const { data, error } = await supabase
+      .schema('fiscal')
+      .from('empresa_areas')
+      .select('area_id')
+      .in('empresa_id', ctx.empresaIds);
+    if (error && !fiscalTableMissing(error)) throw error;
+    (data || []).forEach(r => ids.add(r.area_id));
+  }
+  return Array.from(ids);
+}
+// Helper: respuesta uniforme ante tabla fiscal ausente.
+function fiscalMissingResponse(res, err) {
+  if (err && err.fiscalMissing) {
+    return res.status(403).json({ error: 'Módulo fiscal no configurado' });
+  }
+  console.error('[FISCAL] read error:', err && err.message);
+  return res.status(500).json({ error: 'SERVER_ERROR', message: err && err.message });
+}
+// GET /api/fiscal/expedientes — listado con aislamiento y filtros.
+app.get('/api/fiscal/expedientes', async (req, res) => {
+  const ctx = await fiscalAuthContext(req, res);
+  if (!ctx) return;
+  const { empresa_id, area_id, estado } = req.query;
+  try {
+    let rows = await fiscalListAll('expedientes');
+    if (!ctx.isAdmin) rows = rows.filter(r => fiscalRowVisible(ctx, r));
+    if (empresa_id) rows = rows.filter(r => r.empresa_id === empresa_id);
+    if (area_id) rows = rows.filter(r => r.area_id === area_id);
+    if (estado) rows = rows.filter(r => r.estado === estado);
+    return res.json({ expedientes: rows, total: rows.length });
+  } catch (err) {
+    return fiscalMissingResponse(res, err);
+  }
+});
+// GET /api/fiscal/expedientes/:id — ficha (404 si no es visible).
+app.get('/api/fiscal/expedientes/:id', async (req, res) => {
+  const ctx = await fiscalAuthContext(req, res);
+  if (!ctx) return;
+  try {
+    const rows = await fiscalListAll('expedientes');
+    const exp = rows.find(r => r.id === req.params.id);
+    if (!exp || !fiscalRowVisible(ctx, exp)) return res.status(404).json({ error: 'NOT_FOUND' });
+    return res.json({ expediente: exp });
+  } catch (err) {
+    return fiscalMissingResponse(res, err);
+  }
+});
+// POST /api/fiscal/expedientes — apertura de expediente (central o dept del área).
+app.post('/api/fiscal/expedientes', async (req, res) => {
+  const ctx = await fiscalAuthContext(req, res);
+  if (!ctx) return;
+  const b = req.body || {};
+  const empresaId = String(b.empresa_id || '');
+  const areaId = String(b.area_id || '');
+  const titulo = String(b.titulo || '').trim();
+  if (!empresaId) return res.status(400).json({ error: 'empresa_id requerido' });
+  if (!areaId) return res.status(400).json({ error: 'area_id requerido' });
+  if (!titulo) return res.status(400).json({ error: 'titulo requerido' });
+  if (!ctx.isAdmin && !ctx.areaIds.includes(areaId)) {
+    return res.status(403).json({ error: 'Permiso insuficiente' });
+  }
+  const now = new Date().toISOString();
+  const payload = {
+    empresa_id: empresaId,
+    area_id: areaId,
+    tipo: b.tipo || null,
+    titulo,
+    descripcion: b.descripcion || null,
+    estado: 'abierto',
+    asignado_a: b.asignado_a || null,
+    created_at: now,
+    updated_at: now,
+    created_by: req.user.id,
+  };
+  try {
+    const { data, error } = await supabase
+      .schema('fiscal')
+      .from('expedientes')
+      .insert(payload)
+      .select()
+      .single();
+    if (error) {
+      if (fiscalTableMissing(error)) return res.status(403).json({ error: 'Módulo fiscal no configurado' });
+      throw error;
+    }
+    await logFiscalAudit(req.user.id, {
+      accion: 'expediente_crear', tabla_afectada: 'expedientes',
+      registro_id: data ? data.id : null, area_id: areaId, empresa_id: empresaId,
+      valor_nuevo: payload,
+    });
+    return res.status(201).json({ expediente: data });
+  } catch (err) {
+    console.error('[FISCAL] expedientes POST error:', err.message);
+    return res.status(500).json({ error: 'SERVER_ERROR', message: err.message });
+  }
+});
+// PUT /api/fiscal/expedientes/:id/estado — cambio de estado con historial.
+app.put('/api/fiscal/expedientes/:id/estado', async (req, res) => {
+  const ctx = await fiscalAuthContext(req, res);
+  if (!ctx) return;
+  const { id } = req.params;
+  const b = req.body || {};
+  const estadoNuevo = String(b.estado || '');
+  const estadosOk = ['abierto', 'pendiente', 'en_revision', 'resuelto', 'archivado'];
+  if (!estadosOk.includes(estadoNuevo)) return res.status(400).json({ error: 'estado inválido' });
+  try {
+    const { data: prev, error } = await supabase
+      .schema('fiscal')
+      .from('expedientes')
+      .select('*')
+      .eq('id', id)
+      .single();
+    if (error) {
+      if (fiscalTableMissing(error)) return res.status(403).json({ error: 'Módulo fiscal no configurado' });
+      throw error;
+    }
+    if (!prev || !fiscalRowVisible(ctx, prev)) return res.status(404).json({ error: 'NOT_FOUND' });
+    if (!ctx.isAdmin && !ctx.areaIds.includes(prev.area_id)) {
+      return res.status(403).json({ error: 'Permiso insuficiente' });
+    }
+    const updates = { estado: estadoNuevo, updated_at: new Date().toISOString() };
+    const { data, error: updErr } = await supabase
+      .schema('fiscal')
+      .from('expedientes')
+      .update(updates)
+      .eq('id', id)
+      .select()
+      .single();
+    if (updErr) throw updErr;
+    if (!data) return res.status(404).json({ error: 'NOT_FOUND' });
+    // Historial tolerante: si la tabla no existe, el cambio ya está guardado.
+    try {
+      await supabase.schema('fiscal').from('expediente_historial').insert({
+        expediente_id: id,
+        accion: 'cambio_estado',
+        estado_anterior: prev.estado,
+        estado_nuevo: estadoNuevo,
+        notas: b.notas || null,
+        usuario_id: req.user.id,
+        created_at: new Date().toISOString(),
+      });
+    } catch (histErr) {
+      console.error('[FISCAL] expediente_historial error:', histErr.message);
+    }
+    await logFiscalAudit(req.user.id, {
+      accion: 'expediente_estado', tabla_afectada: 'expedientes',
+      registro_id: id, area_id: prev.area_id, empresa_id: prev.empresa_id,
+      valor_anterior: { estado: prev.estado }, valor_nuevo: updates,
+    });
+    return res.json({ expediente: data });
+  } catch (err) {
+    console.error('[FISCAL] expediente estado PUT error:', err.message);
+    return res.status(500).json({ error: 'SERVER_ERROR', message: err.message });
+  }
+});
+// GET /api/fiscal/licencias — listado con aislamiento y filtros.
+app.get('/api/fiscal/licencias', async (req, res) => {
+  const ctx = await fiscalAuthContext(req, res);
+  if (!ctx) return;
+  const { empresa_id, area_id, estado } = req.query;
+  try {
+    let rows = await fiscalListAll('licencias');
+    if (!ctx.isAdmin) rows = rows.filter(r => fiscalRowVisible(ctx, r));
+    if (empresa_id) rows = rows.filter(r => r.empresa_id === empresa_id);
+    if (area_id) rows = rows.filter(r => r.area_id === area_id);
+    if (estado) rows = rows.filter(r => r.estado === estado);
+    return res.json({ licencias: rows });
+  } catch (err) {
+    return fiscalMissingResponse(res, err);
+  }
+});
+// POST /api/fiscal/licencias — emisión (central o dept del área).
+app.post('/api/fiscal/licencias', async (req, res) => {
+  const ctx = await fiscalAuthContext(req, res);
+  if (!ctx) return;
+  const b = req.body || {};
+  const empresaId = String(b.empresa_id || '');
+  const areaId = String(b.area_id || '');
+  const tipo = String(b.tipo || '').trim();
+  if (!empresaId) return res.status(400).json({ error: 'empresa_id requerido' });
+  if (!areaId) return res.status(400).json({ error: 'area_id requerido' });
+  if (!tipo) return res.status(400).json({ error: 'tipo requerido' });
+  if (!ctx.isAdmin && !ctx.areaIds.includes(areaId)) {
+    return res.status(403).json({ error: 'Permiso insuficiente' });
+  }
+  const now = new Date().toISOString();
+  const payload = {
+    empresa_id: empresaId,
+    area_id: areaId,
+    tipo,
+    numero: b.numero || null,
+    fecha_emision: b.fecha_emision || now,
+    fecha_vencimiento: b.fecha_vencimiento || null,
+    estado: b.estado || 'activa',
+    notas: b.notas || null,
+    created_at: now,
+    updated_at: now,
+  };
+  try {
+    const { data, error } = await supabase
+      .schema('fiscal')
+      .from('licencias')
+      .insert(payload)
+      .select()
+      .single();
+    if (error) {
+      if (fiscalTableMissing(error)) return res.status(403).json({ error: 'Módulo fiscal no configurado' });
+      throw error;
+    }
+    await logFiscalAudit(req.user.id, {
+      accion: 'licencia_crear', tabla_afectada: 'licencias',
+      registro_id: data ? data.id : null, area_id: areaId, empresa_id: empresaId,
+      valor_nuevo: payload,
+    });
+    return res.status(201).json({ licencia: data });
+  } catch (err) {
+    console.error('[FISCAL] licencias POST error:', err.message);
+    return res.status(500).json({ error: 'SERVER_ERROR', message: err.message });
+  }
+});
+// PUT /api/fiscal/licencias/:id — actualización (central o dept del área).
+app.put('/api/fiscal/licencias/:id', async (req, res) => {
+  const ctx = await fiscalAuthContext(req, res);
+  if (!ctx) return;
+  const { id } = req.params;
+  const b = req.body || {};
+  const updates = { updated_at: new Date().toISOString() };
+  ['tipo', 'numero', 'fecha_emision', 'fecha_vencimiento', 'estado', 'notas'].forEach(k => {
+    if (b[k] !== undefined) updates[k] = b[k] === null ? null : String(b[k]);
+  });
+  if (!Object.keys(updates).length) return res.status(400).json({ error: 'Nada que actualizar' });
+  try {
+    const { data: prev, error } = await supabase
+      .schema('fiscal')
+      .from('licencias')
+      .select('*')
+      .eq('id', id)
+      .single();
+    if (error) {
+      if (fiscalTableMissing(error)) return res.status(403).json({ error: 'Módulo fiscal no configurado' });
+      throw error;
+    }
+    if (!prev || !fiscalRowVisible(ctx, prev)) return res.status(404).json({ error: 'NOT_FOUND' });
+    if (!ctx.isAdmin && !ctx.areaIds.includes(prev.area_id)) {
+      return res.status(403).json({ error: 'Permiso insuficiente' });
+    }
+    const anterior = {};
+    Object.keys(updates).forEach(k => { if (k !== 'updated_at') anterior[k] = prev[k]; });
+    const { data, error: updErr } = await supabase
+      .schema('fiscal')
+      .from('licencias')
+      .update(updates)
+      .eq('id', id)
+      .select()
+      .single();
+    if (updErr) throw updErr;
+    if (!data) return res.status(404).json({ error: 'NOT_FOUND' });
+    await logFiscalAudit(req.user.id, {
+      accion: 'licencia_actualizar', tabla_afectada: 'licencias',
+      registro_id: id, area_id: prev.area_id, empresa_id: prev.empresa_id,
+      valor_anterior: anterior, valor_nuevo: updates,
+    });
+    return res.json({ licencia: data });
+  } catch (err) {
+    console.error('[FISCAL] licencias PUT error:', err.message);
+    return res.status(500).json({ error: 'SERVER_ERROR', message: err.message });
+  }
+});
+// GET /api/fiscal/inspecciones — listado con aislamiento y filtros.
+app.get('/api/fiscal/inspecciones', async (req, res) => {
+  const ctx = await fiscalAuthContext(req, res);
+  if (!ctx) return;
+  const { empresa_id, area_id, estado } = req.query;
+  try {
+    let rows = await fiscalListAll('inspecciones');
+    if (!ctx.isAdmin) rows = rows.filter(r => fiscalRowVisible(ctx, r));
+    if (empresa_id) rows = rows.filter(r => r.empresa_id === empresa_id);
+    if (area_id) rows = rows.filter(r => r.area_id === area_id);
+    if (estado) rows = rows.filter(r => r.estado === estado);
+    return res.json({ inspecciones: rows });
+  } catch (err) {
+    return fiscalMissingResponse(res, err);
+  }
+});
+// GET /api/fiscal/tasas — catálogo tarifario del área visible.
+app.get('/api/fiscal/tasas', async (req, res) => {
+  const ctx = await fiscalAuthContext(req, res);
+  if (!ctx) return;
+  const { area_id, activa } = req.query;
+  try {
+    const areaPermitidas = await fiscalVisibleAreaIds(ctx);
+    let rows = await fiscalListAll('tasas', 'concepto');
+    if (areaPermitidas !== null) rows = rows.filter(r => r.area_id && areaPermitidas.includes(r.area_id));
+    if (area_id) rows = rows.filter(r => r.area_id === area_id);
+    if (activa !== undefined) {
+      const quiereActiva = String(activa) === 'true' || String(activa) === '1';
+      rows = rows.filter(r => !!r.activa === quiereActiva);
+    }
+    return res.json({ tasas: rows });
+  } catch (err) {
+    return fiscalMissingResponse(res, err);
+  }
+});
+// POST /api/fiscal/tasas — alta de tasa tarifaria (central o dept del área).
+app.post('/api/fiscal/tasas', async (req, res) => {
+  const ctx = await fiscalAuthContext(req, res);
+  if (!ctx) return;
+  const b = req.body || {};
+  const areaId = String(b.area_id || '');
+  const concepto = String(b.concepto || '').trim();
+  if (!areaId) return res.status(400).json({ error: 'area_id requerido' });
+  if (!concepto) return res.status(400).json({ error: 'concepto requerido' });
+  if (!ctx.isAdmin && !ctx.areaIds.includes(areaId)) {
+    return res.status(403).json({ error: 'Permiso insuficiente' });
+  }
+  const now = new Date().toISOString();
+  const payload = {
+    referencia_legal: b.referencia_legal || null,
+    concepto,
+    descripcion: b.descripcion || null,
+    area_id: areaId,
+    unidad_id: b.unidad_id || null,
+    unidad_calculo: b.unidad_calculo || null,
+    importe: b.importe != null ? Number(b.importe) : null,
+    moneda: b.moneda || 'XAF',
+    fundamento_normativo: b.fundamento_normativo || null,
+    pagina_referencia: b.pagina_referencia || null,
+    vigente_desde: b.vigente_desde || now,
+    vigente_hasta: b.vigente_hasta || null,
+    version: 1,
+    activa: b.activa === undefined ? true : !!b.activa,
+    created_at: now,
+    updated_at: now,
+  };
+  try {
+    const { data, error } = await supabase
+      .schema('fiscal')
+      .from('tasas')
+      .insert(payload)
+      .select()
+      .single();
+    if (error) {
+      if (fiscalTableMissing(error)) return res.status(403).json({ error: 'Módulo fiscal no configurado' });
+      throw error;
+    }
+    await logFiscalAudit(req.user.id, {
+      accion: 'tasa_crear', tabla_afectada: 'tasas',
+      registro_id: data ? data.id : null, area_id: areaId,
+      valor_nuevo: payload,
+    });
+    return res.status(201).json({ tasa: data });
+  } catch (err) {
+    console.error('[FISCAL] tasas POST error:', err.message);
+    return res.status(500).json({ error: 'SERVER_ERROR', message: err.message });
+  }
+});
+// GET /api/fiscal/liquidaciones — listado con aislamiento y filtros.
+app.get('/api/fiscal/liquidaciones', async (req, res) => {
+  const ctx = await fiscalAuthContext(req, res);
+  if (!ctx) return;
+  const { empresa_id, area_id, estado } = req.query;
+  try {
+    let rows = await fiscalListAll('liquidaciones');
+    if (!ctx.isAdmin) rows = rows.filter(r => fiscalRowVisible(ctx, r));
+    if (empresa_id) rows = rows.filter(r => r.empresa_id === empresa_id);
+    if (area_id) rows = rows.filter(r => r.area_id === area_id);
+    if (estado) rows = rows.filter(r => r.estado === estado);
+    return res.json({ liquidaciones: rows });
+  } catch (err) {
+    return fiscalMissingResponse(res, err);
+  }
+});
+// POST /api/fiscal/liquidaciones — liquidación de tasa a una empresa.
+app.post('/api/fiscal/liquidaciones', async (req, res) => {
+  const ctx = await fiscalAuthContext(req, res);
+  if (!ctx) return;
+  const b = req.body || {};
+  const empresaId = String(b.empresa_id || '');
+  const areaId = String(b.area_id || '');
+  const concepto = String(b.concepto || '').trim();
+  const importe = Number(b.importe);
+  if (!empresaId) return res.status(400).json({ error: 'empresa_id requerido' });
+  if (!areaId) return res.status(400).json({ error: 'area_id requerido' });
+  if (!concepto) return res.status(400).json({ error: 'concepto requerido' });
+  if (!Number.isFinite(importe) || importe <= 0) return res.status(400).json({ error: 'importe inválido' });
+  const puedeDept = ctx.areaIds.includes(areaId);
+  const puedeEmpresa = ctx.empresaIds.includes(empresaId) &&
+    ctx.roles.some(r => FISCAL_EMPRESA_ROLES.includes(r.role) && r.empresa_id === empresaId &&
+      r.role === 'fiscal_admin_empresa');
+  if (!ctx.isAdmin && !puedeDept && !puedeEmpresa) {
+    return res.status(403).json({ error: 'Permiso insuficiente' });
+  }
+  const now = new Date().toISOString();
+  const payload = {
+    empresa_id: empresaId,
+    tasa_id: b.tasa_id || null,
+    area_id: areaId,
+    concepto,
+    importe,
+    moneda: b.moneda || 'XAF',
+    estado: 'pendiente',
+    egpay_referencia: null,
+    created_at: now,
+    updated_at: now,
+    created_by: req.user.id,
+  };
+  try {
+    const { data, error } = await supabase
+      .schema('fiscal')
+      .from('liquidaciones')
+      .insert(payload)
+      .select()
+      .single();
+    if (error) {
+      if (fiscalTableMissing(error)) return res.status(403).json({ error: 'Módulo fiscal no configurado' });
+      throw error;
+    }
+    await logFiscalAudit(req.user.id, {
+      accion: 'liquidacion_crear', tabla_afectada: 'liquidaciones',
+      registro_id: data ? data.id : null, area_id: areaId, empresa_id: empresaId,
+      valor_nuevo: payload,
+    });
+    return res.status(201).json({ liquidacion: data });
+  } catch (err) {
+    console.error('[FISCAL] liquidaciones POST error:', err.message);
+    return res.status(500).json({ error: 'SERVER_ERROR', message: err.message });
+  }
+});
+// POST /api/fiscal/liquidaciones/:id/pagar — inicia el pago EGPay de la
+// liquidación (queda pendiente de integración con la pasarela).
+app.post('/api/fiscal/liquidaciones/:id/pagar', async (req, res) => {
+  const ctx = await fiscalAuthContext(req, res);
+  if (!ctx) return;
+  const { id } = req.params;
+  try {
+    const { data: liq, error } = await supabase
+      .schema('fiscal')
+      .from('liquidaciones')
+      .select('*')
+      .eq('id', id)
+      .single();
+    if (error) {
+      if (fiscalTableMissing(error)) return res.status(403).json({ error: 'Módulo fiscal no configurado' });
+      throw error;
+    }
+    if (!liq || !fiscalRowVisible(ctx, liq)) return res.status(404).json({ error: 'NOT_FOUND' });
+    const now = new Date().toISOString();
+    const payload = {
+      liquidacion_id: id,
+      monto: liq.importe,
+      moneda: liq.moneda || 'XAF',
+      estado: 'pendiente',
+      egpay_response: null,
+      conciliado: false,
+      created_at: now,
+      updated_at: now,
+    };
+    const { data, error: payErr } = await supabase
+      .schema('fiscal')
+      .from('pagos')
+      .insert(payload)
+      .select()
+      .single();
+    if (payErr) {
+      if (fiscalTableMissing(payErr)) return res.status(403).json({ error: 'Módulo fiscal no configurado' });
+      throw payErr;
+    }
+    await logFiscalAudit(req.user.id, {
+      accion: 'pago_iniciar', tabla_afectada: 'pagos',
+      registro_id: data ? data.id : null, area_id: liq.area_id, empresa_id: liq.empresa_id,
+      valor_nuevo: payload,
+    });
+    return res.status(201).json({ pago: data, pendiente_integracion: true });
+  } catch (err) {
+    console.error('[FISCAL] pagar POST error:', err.message);
+    return res.status(500).json({ error: 'SERVER_ERROR', message: err.message });
+  }
+});
+// GET /api/fiscal/pagos — pagos de las liquidaciones visibles.
+app.get('/api/fiscal/pagos', async (req, res) => {
+  const ctx = await fiscalAuthContext(req, res);
+  if (!ctx) return;
+  const { empresa_id, liquidacion_id, estado } = req.query;
+  try {
+    let liqRows = await fiscalListAll('liquidaciones');
+    if (!ctx.isAdmin) liqRows = liqRows.filter(r => fiscalRowVisible(ctx, r));
+    if (empresa_id) liqRows = liqRows.filter(r => r.empresa_id === empresa_id);
+    const liqIdx = {};
+    liqRows.forEach(r => { liqIdx[r.id] = r; });
+    let rows = await fiscalListAll('pagos');
+    rows = rows.filter(p => liqIdx[p.liquidacion_id]);
+    if (liquidacion_id) rows = rows.filter(p => p.liquidacion_id === liquidacion_id);
+    if (estado) rows = rows.filter(p => p.estado === estado);
+    return res.json({ pagos: rows, total: rows.length });
+  } catch (err) {
+    return fiscalMissingResponse(res, err);
+  }
+});
+// GET /api/fiscal/documentos — documentos de las empresas visibles.
+app.get('/api/fiscal/documentos', async (req, res) => {
+  const ctx = await fiscalAuthContext(req, res);
+  if (!ctx) return;
+  const { empresa_id } = req.query;
+  try {
+    let rows = await fiscalListAll('documentos');
+    if (!ctx.isAdmin) rows = rows.filter(r => ctx.empresaIds.includes(r.empresa_id));
+    if (empresa_id) rows = rows.filter(r => r.empresa_id === empresa_id);
+    return res.json({ documentos: rows });
+  } catch (err) {
+    return fiscalMissingResponse(res, err);
+  }
+});
+// GET /api/fiscal/notificaciones — avisos de las empresas visibles.
+app.get('/api/fiscal/notificaciones', async (req, res) => {
+  const ctx = await fiscalAuthContext(req, res);
+  if (!ctx) return;
+  const { empresa_id } = req.query;
+  try {
+    let rows = await fiscalListAll('notificaciones');
+    if (!ctx.isAdmin) rows = rows.filter(r => ctx.empresaIds.includes(r.empresa_id));
+    if (empresa_id) rows = rows.filter(r => r.empresa_id === empresa_id);
+    return res.json({ notificaciones: rows });
+  } catch (err) {
+    return fiscalMissingResponse(res, err);
+  }
+});
+// GET /api/fiscal/empresa/:empresaId/usuarios — roles del portal de la empresa.
+app.get('/api/fiscal/empresa/:empresaId/usuarios', async (req, res) => {
+  const ctx = await fiscalEmpresaAllowed(req, res, req.params.empresaId);
+  if (!ctx) return;
+  try {
+    const { data, error } = await supabase
+      .schema('fiscal')
+      .from('user_roles')
+      .select('id, user_id, role, area_id, empresa_id, created_at')
+      .eq('empresa_id', req.params.empresaId)
+      .order('created_at', { ascending: false });
+    if (error) {
+      if (fiscalTableMissing(error)) return res.status(403).json({ error: 'Módulo fiscal no configurado' });
+      throw error;
+    }
+    return res.json({ usuarios: data || [] });
+  } catch (err) {
+    console.error('[FISCAL] empresa usuarios error:', err.message);
+    return res.status(500).json({ error: 'SERVER_ERROR', message: err.message });
+  }
+});
+// GET /api/fiscal/empresa/:empresaId/obligaciones — vista calculada de
+// pendientes de la empresa (liquidaciones, licencias por caducar, expedientes).
+app.get('/api/fiscal/empresa/:empresaId/obligaciones', async (req, res) => {
+  const ctx = await fiscalEmpresaAllowed(req, res, req.params.empresaId);
+  if (!ctx) return;
+  const empresaId = req.params.empresaId;
+  try {
+    const [liqRows, licRows, expRows] = await Promise.all([
+      fiscalListAll('liquidaciones').catch(() => []),
+      fiscalListAll('licencias').catch(() => []),
+      fiscalListAll('expedientes').catch(() => []),
+    ]);
+    const obligaciones = [];
+    (liqRows || []).filter(l => l.empresa_id === empresaId && l.estado === 'pendiente')
+      .forEach(l => obligaciones.push({
+        id: l.id, tipo: 'liquidacion', titulo: l.concepto || l.id,
+        detalle: (l.importe != null ? String(l.importe) + ' ' + (l.moneda || '') : ''),
+        fecha_limite: null, estado: l.estado,
+      }));
+    const horizonte = Date.now() + 90 * 24 * 60 * 60 * 1000;
+    (licRows || []).filter(l => l.empresa_id === empresaId && l.estado === 'activa' &&
+      l.fecha_vencimiento && Date.parse(l.fecha_vencimiento) < horizonte)
+      .forEach(l => obligaciones.push({
+        id: l.id, tipo: 'licencia', titulo: (l.tipo || '') + ' · ' + (l.numero || l.id),
+        detalle: '', fecha_limite: l.fecha_vencimiento, estado: 'por_caducar',
+      }));
+    (expRows || []).filter(e => e.empresa_id === empresaId &&
+      ['abierto', 'pendiente', 'en_revision'].includes(e.estado))
+      .forEach(e => obligaciones.push({
+        id: e.id, tipo: 'expediente', titulo: e.titulo || e.tipo || e.id,
+        detalle: e.tipo || '', fecha_limite: null, estado: e.estado,
+      }));
+    return res.json({ obligaciones });
+  } catch (err) {
+    return fiscalMissingResponse(res, err);
   }
 });
