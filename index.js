@@ -15531,3 +15531,248 @@ app.put('/api/fiscal/pagos/:id/conciliar', async (req, res) => {
     return res.status(500).json({ error: 'SERVER_ERROR', message: err.message });
   }
 });
+
+// ── Auditoría: GET /api/fiscal/auditoria ─────────────────────────
+// Solo fiscal_admin_central o fiscal_auditor. Solo lectura.
+app.get('/api/fiscal/auditoria', async (req, res) => {
+  const ok = await checkFiscalRole(req, res, ['fiscal_admin_central', 'fiscal_auditor']);
+  if (!ok) return;
+  const { user_id, accion, tabla_afectada, empresa_id, area_id, desde, hasta, limit } = req.query;
+  try {
+    let q = supabase.schema('fiscal').from('auditoria_log').select('*').order('created_at', { ascending: false });
+    if (user_id) q = q.eq('user_id', String(user_id));
+    if (accion) q = q.ilike('accion', `%${fiscalLikeValue(accion)}%`);
+    if (tabla_afectada) q = q.ilike('tabla_afectada', `%${fiscalLikeValue(tabla_afectada)}%`);
+    if (empresa_id) q = q.eq('empresa_id', String(empresa_id));
+    if (area_id) q = q.eq('area_id', String(area_id));
+    if (desde) q = q.gte('created_at', String(desde));
+    if (hasta) q = q.lte('created_at', String(hasta));
+    const pageLimit = Math.min(Number(limit) || 500, 1000);
+    q = q.limit(pageLimit);
+    const { data, error } = await q;
+    if (error) {
+      if (fiscalTableMissing(error)) return res.json({ entries: [], total: 0 });
+      throw error;
+    }
+    const entries = data || [];
+    return res.json({ entries, total: entries.length });
+  } catch (err) {
+    console.error('[FISCAL] auditoria GET error:', err.message);
+    return res.status(500).json({ error: 'SERVER_ERROR', message: err.message });
+  }
+});
+
+// ── Informes: GET /api/fiscal/informes/empresas ───────────────────
+app.get('/api/fiscal/informes/empresas', async (req, res) => {
+  const ctx = await fiscalAuthContext(req, res);
+  if (!ctx) return;
+  const { empresa_id, desde, hasta } = req.query;
+  try {
+    let empQ = supabase.schema('fiscal').from('empresas').select('id, razon_social, nombre_comercial, nif, municipio, estado');
+    if (empresa_id) empQ = empQ.eq('id', String(empresa_id));
+    if (!ctx.isAdmin) {
+      const visibles = await resolveVisibleEmpresaIds(ctx);
+      if (visibles && visibles.length) empQ = empQ.in('id', visibles);
+      else if (visibles && !visibles.length) return res.json({ empresas: [] });
+    }
+    const { data: emps, error: empErr } = await empQ.order('razon_social');
+    if (empErr) {
+      if (fiscalTableMissing(empErr)) return res.json({ empresas: [] });
+      throw empErr;
+    }
+    const empresas = emps || [];
+    // Para cada empresa: contar expedientes, licencias, liquidaciones, pagos y sumar liquidado
+    const resultados = await Promise.all(empresas.map(async (emp) => {
+      const filters = { empresa_id: emp.id, desde, hasta };
+      async function countTable(table, dField) {
+        try {
+          let q = supabase.schema('fiscal').from(table).select('id', { count: 'exact', head: true }).eq('empresa_id', emp.id);
+          if (desde && dField) q = q.gte(dField, String(desde));
+          if (hasta && dField) q = q.lte(dField, String(hasta));
+          const { count, error } = await q;
+          if (error && fiscalTableMissing(error)) return 0;
+          return count || 0;
+        } catch { return 0; }
+      }
+      async function sumLiquidado() {
+        try {
+          let q = supabase.schema('fiscal').from('liquidaciones').select('importe, moneda').eq('empresa_id', emp.id).in('estado', ['conciliado', 'confirmado', 'pendiente_conciliacion']);
+          if (desde) q = q.gte('created_at', String(desde));
+          if (hasta) q = q.lte('created_at', String(hasta));
+          const { data, error } = await q;
+          if (error && fiscalTableMissing(error)) return { total: 0, moneda: 'XAF' };
+          const rows = data || [];
+          const total = rows.reduce((s, r) => s + (Number(r.importe) || 0), 0);
+          return { total, moneda: rows[0]?.moneda || 'XAF' };
+        } catch { return { total: 0, moneda: 'XAF' }; }
+      }
+      const [expedientes, licencias, liquidaciones, pagos, liq] = await Promise.all([
+        countTable('expedientes', 'created_at'),
+        countTable('licencias', 'fecha_emision'),
+        countTable('liquidaciones', 'created_at'),
+        countTable('pagos', 'created_at'),
+        sumLiquidado(),
+      ]);
+      return {
+        empresa_id: emp.id,
+        razon_social: emp.razon_social,
+        nombre_comercial: emp.nombre_comercial,
+        nif: emp.nif,
+        municipio: emp.municipio,
+        estado: emp.estado,
+        expedientes,
+        licencias,
+        liquidaciones,
+        pagos,
+        total_liquidado: liq.total,
+        moneda: liq.moneda,
+      };
+    }));
+    return res.json({ empresas: resultados });
+  } catch (err) {
+    console.error('[FISCAL] informes/empresas GET error:', err.message);
+    return res.status(500).json({ error: 'SERVER_ERROR', message: err.message });
+  }
+});
+
+// ── Informes: GET /api/fiscal/informes/actividad ──────────────────
+app.get('/api/fiscal/informes/actividad', async (req, res) => {
+  const ctx = await fiscalAuthContext(req, res);
+  if (!ctx) return;
+  try {
+    let empQ = supabase.schema('fiscal').from('empresas').select('id, actividad_principal, estado');
+    if (!ctx.isAdmin) {
+      const visibles = await resolveVisibleEmpresaIds(ctx);
+      if (visibles && visibles.length) empQ = empQ.in('id', visibles);
+      else if (visibles && !visibles.length) return res.json({ grupos: [] });
+    }
+    const { data: emps, error: empErr } = await empQ;
+    if (empErr) {
+      if (fiscalTableMissing(empErr)) return res.json({ grupos: [] });
+      throw empErr;
+    }
+    const empresas = emps || [];
+    // Agrupar por actividad_principal
+    const map = {};
+    for (const emp of empresas) {
+      const key = (emp.actividad_principal || '').trim() || '';
+      if (!map[key]) map[key] = { actividad: key, total_empresas: 0, estados: {} };
+      map[key].total_empresas++;
+      const est = emp.estado || 'desconocido';
+      map[key].estados[est] = (map[key].estados[est] || 0) + 1;
+    }
+    const grupos = Object.values(map).sort((a, b) => b.total_empresas - a.total_empresas);
+    return res.json({ grupos });
+  } catch (err) {
+    console.error('[FISCAL] informes/actividad GET error:', err.message);
+    return res.status(500).json({ error: 'SERVER_ERROR', message: err.message });
+  }
+});
+
+// ── Informes: GET /api/fiscal/informes/tasas ──────────────────────
+app.get('/api/fiscal/informes/tasas', async (req, res) => {
+  const ctx = await fiscalAuthContext(req, res);
+  if (!ctx) return;
+  const { area_id, desde, hasta } = req.query;
+  try {
+    // Cargar tasas visibles
+    let tasasQ = supabase.schema('fiscal').from('tasas').select('id, concepto, area_id');
+    if (area_id) tasasQ = tasasQ.eq('area_id', String(area_id));
+    if (!ctx.isAdmin && ctx.areaIds.length) tasasQ = tasasQ.in('area_id', ctx.areaIds);
+    const { data: tasas, error: tasasErr } = await tasasQ;
+    if (tasasErr) {
+      if (fiscalTableMissing(tasasErr)) return res.json({ tasas: [] });
+      throw tasasErr;
+    }
+    // Cargar áreas para nombre
+    const { data: areas } = await supabase.schema('fiscal').from('areas').select('id, nombre').catch(() => ({ data: [] }));
+    const areaNombreMap = {};
+    (areas || []).forEach(a => { areaNombreMap[a.id] = a.nombre; });
+
+    const resultados = await Promise.all((tasas || []).map(async (tasa) => {
+      try {
+        let liqQ = supabase.schema('fiscal').from('liquidaciones').select('id, importe, moneda, estado').eq('tasa_id', tasa.id);
+        if (desde) liqQ = liqQ.gte('created_at', String(desde));
+        if (hasta) liqQ = liqQ.lte('created_at', String(hasta));
+        const { data: liqs, error: liqErr } = await liqQ;
+        if (liqErr && fiscalTableMissing(liqErr)) return null;
+        const rows = liqs || [];
+        const total_liquidaciones = rows.length;
+        const confirmadas = rows.filter(r => ['conciliado', 'confirmado', 'pendiente_conciliacion'].includes(r.estado));
+        const pendientes = rows.filter(r => r.estado === 'pendiente' || r.estado === 'iniciado');
+        const total_liquidado = confirmadas.reduce((s, r) => s + (Number(r.importe) || 0), 0);
+        const moneda = rows[0]?.moneda || 'XAF';
+        const tasa_pago_medio = total_liquidaciones > 0 ? confirmadas.length / total_liquidaciones : 0;
+        return {
+          tasa_id: tasa.id,
+          concepto: tasa.concepto,
+          area_nombre: areaNombreMap[tasa.area_id] || tasa.area_id || '',
+          total_liquidaciones,
+          total_liquidado,
+          moneda,
+          pagos_confirmados: confirmadas.length,
+          pagos_pendientes: pendientes.length,
+          tasa_pago_medio,
+        };
+      } catch { return null; }
+    }));
+    return res.json({ tasas: resultados.filter(Boolean).sort((a, b) => b.total_liquidado - a.total_liquidado) });
+  } catch (err) {
+    console.error('[FISCAL] informes/tasas GET error:', err.message);
+    return res.status(500).json({ error: 'SERVER_ERROR', message: err.message });
+  }
+});
+
+// ── Informes: GET /api/fiscal/informes/municipio ──────────────────
+app.get('/api/fiscal/informes/municipio', async (req, res) => {
+  const ctx = await fiscalAuthContext(req, res);
+  if (!ctx) return;
+  try {
+    let empQ = supabase.schema('fiscal').from('empresas').select('id, municipio, estado');
+    if (!ctx.isAdmin) {
+      const visibles = await resolveVisibleEmpresaIds(ctx);
+      if (visibles && visibles.length) empQ = empQ.in('id', visibles);
+      else if (visibles && !visibles.length) return res.json({ municipios: [] });
+    }
+    const { data: emps, error: empErr } = await empQ;
+    if (empErr) {
+      if (fiscalTableMissing(empErr)) return res.json({ municipios: [] });
+      throw empErr;
+    }
+    const empresas = emps || [];
+    const empIds = empresas.map(e => e.id);
+    // Cargar expedientes y licencias para las empresas visibles
+    const { data: exps } = empIds.length
+      ? await supabase.schema('fiscal').from('expedientes').select('empresa_id, estado').in('empresa_id', empIds).catch(() => ({ data: [] }))
+      : { data: [] };
+    const { data: lics } = empIds.length
+      ? await supabase.schema('fiscal').from('licencias').select('empresa_id, estado').in('empresa_id', empIds).catch(() => ({ data: [] }))
+      : { data: [] };
+    // Mapas auxiliares empresa→municipio
+    const empMuniMap = {};
+    empresas.forEach(e => { empMuniMap[e.id] = (e.municipio || '').trim(); });
+    // Agrupar por municipio
+    const map = {};
+    for (const emp of empresas) {
+      const mun = (emp.municipio || '').trim() || '';
+      if (!map[mun]) map[mun] = { municipio: mun, total_empresas: 0, total_expedientes: 0, expedientes_abiertos: 0, licencias_activas: 0 };
+      map[mun].total_empresas++;
+    }
+    for (const exp of (exps || [])) {
+      const mun = empMuniMap[exp.empresa_id] || '';
+      if (!map[mun]) map[mun] = { municipio: mun, total_empresas: 0, total_expedientes: 0, expedientes_abiertos: 0, licencias_activas: 0 };
+      map[mun].total_expedientes++;
+      if (exp.estado === 'abierto' || exp.estado === 'pendiente' || exp.estado === 'en_revision') map[mun].expedientes_abiertos++;
+    }
+    for (const lic of (lics || [])) {
+      const mun = empMuniMap[lic.empresa_id] || '';
+      if (!map[mun]) map[mun] = { municipio: mun, total_empresas: 0, total_expedientes: 0, expedientes_abiertos: 0, licencias_activas: 0 };
+      if (lic.estado === 'activa' || lic.estado === 'emitida') map[mun].licencias_activas++;
+    }
+    const municipios = Object.values(map).sort((a, b) => b.total_empresas - a.total_empresas);
+    return res.json({ municipios });
+  } catch (err) {
+    console.error('[FISCAL] informes/municipio GET error:', err.message);
+    return res.status(500).json({ error: 'SERVER_ERROR', message: err.message });
+  }
+});
