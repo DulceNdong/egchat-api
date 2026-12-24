@@ -15317,3 +15317,217 @@ app.get('/api/fiscal/empresa/:empresaId/obligaciones', async (req, res) => {
     return fiscalMissingResponse(res, err);
   }
 });
+
+// ── Tasas: GET /api/fiscal/tasas/:id ─────────────────────────────
+app.get('/api/fiscal/tasas/:id', async (req, res) => {
+  const ctx = await fiscalAuthContext(req, res);
+  if (!ctx) return;
+  const { id } = req.params;
+  try {
+    const { data, error } = await supabase
+      .schema('fiscal').from('tasas').select('*').eq('id', id).single();
+    if (error) {
+      if (fiscalTableMissing(error)) return res.status(403).json({ error: 'Módulo fiscal no configurado' });
+      throw error;
+    }
+    if (!data) return res.status(404).json({ error: 'NOT_FOUND' });
+    return res.json({ tasa: data });
+  } catch (err) {
+    return fiscalMissingResponse(res, err);
+  }
+});
+
+// ── Tasas: PUT /api/fiscal/tasas/:id ─────────────────────────────
+app.put('/api/fiscal/tasas/:id', async (req, res) => {
+  const ctx = await fiscalAuthContext(req, res);
+  if (!ctx) return;
+  if (!ctx.isAdmin) return res.status(403).json({ error: 'Permiso insuficiente' });
+  const { id } = req.params;
+  const b = req.body || {};
+  const now = new Date().toISOString();
+  const updates = {
+    ...(b.concepto != null ? { concepto: String(b.concepto).trim() } : {}),
+    ...(b.descripcion != null ? { descripcion: b.descripcion } : {}),
+    ...(b.unidad_calculo != null ? { unidad_calculo: b.unidad_calculo } : {}),
+    ...(Object.prototype.hasOwnProperty.call(b, 'importe') ? { importe: b.importe != null ? Number(b.importe) : null } : {}),
+    ...(b.moneda != null ? { moneda: b.moneda } : {}),
+    ...(b.fundamento_normativo != null ? { fundamento_normativo: b.fundamento_normativo } : {}),
+    ...(b.referencia_legal != null ? { referencia_legal: b.referencia_legal } : {}),
+    ...(b.pagina_referencia != null ? { pagina_referencia: b.pagina_referencia } : {}),
+    ...(b.vigente_desde != null ? { vigente_desde: b.vigente_desde } : {}),
+    ...(b.vigente_hasta != null ? { vigente_hasta: b.vigente_hasta } : {}),
+    ...(b.activa != null ? { activa: !!b.activa } : {}),
+    updated_at: now,
+  };
+  try {
+    const { data, error } = await supabase
+      .schema('fiscal').from('tasas').update(updates).eq('id', id).select().single();
+    if (error) {
+      if (fiscalTableMissing(error)) return res.status(403).json({ error: 'Módulo fiscal no configurado' });
+      throw error;
+    }
+    if (!data) return res.status(404).json({ error: 'NOT_FOUND' });
+    await logFiscalAudit(req.user.id, {
+      accion: 'tasa_editar', tabla_afectada: 'tasas', registro_id: id, valor_nuevo: updates,
+    });
+    return res.json({ tasa: data });
+  } catch (err) {
+    console.error('[FISCAL] tasas PUT error:', err.message);
+    return res.status(500).json({ error: 'SERVER_ERROR', message: err.message });
+  }
+});
+
+// ── Tasas: GET /api/fiscal/tasas/:id/versiones ───────────────────
+// Devuelve el historial de versiones de la tasa (si se guarda historial en tabla separada).
+// Si no existe tabla de versiones, devuelve la propia tasa como versión única.
+app.get('/api/fiscal/tasas/:id/versiones', async (req, res) => {
+  const ctx = await fiscalAuthContext(req, res);
+  if (!ctx) return;
+  const { id } = req.params;
+  try {
+    // Intentar tabla tasas_versiones (opcional); si no existe, devolver la tasa actual
+    const { data: versiones, error: verErr } = await supabase
+      .schema('fiscal').from('tasas_versiones').select('*').eq('tasa_id', id).order('version', { ascending: false });
+    if (verErr) {
+      // Si la tabla no existe, devolver la tasa actual como versión única
+      if (fiscalTableMissing(verErr)) {
+        const { data: tasa } = await supabase.schema('fiscal').from('tasas').select('*').eq('id', id).single();
+        if (!tasa) return res.json({ versiones: [] });
+        return res.json({ versiones: [{ id: tasa.id, version: tasa.version || 1, importe: tasa.importe, moneda: tasa.moneda, vigente_desde: tasa.vigente_desde, vigente_hasta: tasa.vigente_hasta, created_at: tasa.created_at }] });
+      }
+      throw verErr;
+    }
+    return res.json({ versiones: versiones || [] });
+  } catch (err) {
+    return fiscalMissingResponse(res, err);
+  }
+});
+
+// ── Liquidaciones: GET /api/fiscal/liquidaciones/:id ─────────────
+app.get('/api/fiscal/liquidaciones/:id', async (req, res) => {
+  const ctx = await fiscalAuthContext(req, res);
+  if (!ctx) return;
+  const { id } = req.params;
+  try {
+    const { data, error } = await supabase
+      .schema('fiscal').from('liquidaciones').select('*').eq('id', id).single();
+    if (error) {
+      if (fiscalTableMissing(error)) return res.status(403).json({ error: 'Módulo fiscal no configurado' });
+      throw error;
+    }
+    if (!data || !fiscalRowVisible(ctx, data)) return res.status(404).json({ error: 'NOT_FOUND' });
+    return res.json({ liquidacion: data });
+  } catch (err) {
+    return fiscalMissingResponse(res, err);
+  }
+});
+
+// ── Pagos: GET /api/fiscal/pagos/:id ─────────────────────────────
+app.get('/api/fiscal/pagos/:id', async (req, res) => {
+  const ctx = await fiscalAuthContext(req, res);
+  if (!ctx) return;
+  const { id } = req.params;
+  try {
+    const { data: pago, error } = await supabase
+      .schema('fiscal').from('pagos').select('*').eq('id', id).single();
+    if (error) {
+      if (fiscalTableMissing(error)) return res.status(403).json({ error: 'Módulo fiscal no configurado' });
+      throw error;
+    }
+    if (!pago) return res.status(404).json({ error: 'NOT_FOUND' });
+    // Verificar acceso a través de la liquidación
+    const { data: liq } = await supabase
+      .schema('fiscal').from('liquidaciones').select('*').eq('id', pago.liquidacion_id).single();
+    if (!liq || !fiscalRowVisible(ctx, liq)) return res.status(404).json({ error: 'NOT_FOUND' });
+    return res.json({ pago });
+  } catch (err) {
+    return fiscalMissingResponse(res, err);
+  }
+});
+
+// ── Recibos: GET /api/fiscal/recibos/:pagoId ─────────────────────
+// Genera/devuelve datos del recibo. Requiere pago conciliado (400 si no).
+app.get('/api/fiscal/recibos/:pagoId', async (req, res) => {
+  const ctx = await fiscalAuthContext(req, res);
+  if (!ctx) return;
+  const { pagoId } = req.params;
+  try {
+    const { data: pago, error: pagoErr } = await supabase
+      .schema('fiscal').from('pagos').select('*').eq('id', pagoId).single();
+    if (pagoErr) {
+      if (fiscalTableMissing(pagoErr)) return res.status(403).json({ error: 'Módulo fiscal no configurado' });
+      throw pagoErr;
+    }
+    if (!pago) return res.status(404).json({ error: 'NOT_FOUND' });
+    if (!pago.conciliado) return res.status(400).json({ error: 'PAGO_NO_CONCILIADO', message: 'El pago no está conciliado; el recibo no está disponible' });
+    // Verificar acceso a través de la liquidación
+    const { data: liq } = await supabase
+      .schema('fiscal').from('liquidaciones').select('*').eq('id', pago.liquidacion_id).single();
+    if (!liq || !fiscalRowVisible(ctx, liq)) return res.status(404).json({ error: 'NOT_FOUND' });
+    // Nombre de empresa (best-effort)
+    let empresaNombre = null;
+    if (liq.empresa_id) {
+      const { data: emp } = await supabase
+        .schema('fiscal').from('empresas').select('razon_social, nombre_comercial').eq('id', liq.empresa_id).single().catch(() => ({ data: null }));
+      if (emp) empresaNombre = emp.nombre_comercial || emp.razon_social;
+    }
+    const numeroRecibo = `REC-${pagoId.replace(/-/g, '').slice(0, 12).toUpperCase()}`;
+    return res.json({
+      recibo: {
+        numero_recibo: numeroRecibo,
+        pago_id: pago.id,
+        liquidacion_id: liq.id,
+        empresa: empresaNombre,
+        concepto: liq.concepto || null,
+        importe: pago.monto,
+        moneda: pago.moneda || liq.moneda || 'XAF',
+        fecha_pago: pago.created_at,
+        fecha_conciliacion: pago.updated_at || null,
+        estado: pago.estado,
+      },
+    });
+  } catch (err) {
+    return fiscalMissingResponse(res, err);
+  }
+});
+
+// ── Conciliación: PUT /api/fiscal/pagos/:id/conciliar ────────────
+// Solo fiscal_tesoreria o fiscal_admin_central.
+app.put('/api/fiscal/pagos/:id/conciliar', async (req, res) => {
+  const ctx = await fiscalAuthContext(req, res);
+  if (!ctx) return;
+  const tieneTesorer = ctx.roles.some(r =>
+    r.role === 'fiscal_admin_central' || r.role === 'fiscal_supervisor' || r.role === 'fiscal_tesoreria'
+  );
+  if (!tieneTesorer) return res.status(403).json({ error: 'Permiso insuficiente' });
+  const { id } = req.params;
+  const now = new Date().toISOString();
+  try {
+    const { data: pago, error: pagoErr } = await supabase
+      .schema('fiscal').from('pagos').select('*').eq('id', id).single();
+    if (pagoErr) {
+      if (fiscalTableMissing(pagoErr)) return res.status(403).json({ error: 'Módulo fiscal no configurado' });
+      throw pagoErr;
+    }
+    if (!pago) return res.status(404).json({ error: 'NOT_FOUND' });
+    // Actualizar pago
+    const { data: pagoUpd, error: updErr } = await supabase
+      .schema('fiscal').from('pagos')
+      .update({ conciliado: true, estado: 'conciliado', updated_at: now })
+      .eq('id', id).select().single();
+    if (updErr) throw updErr;
+    // Actualizar liquidación a conciliado
+    await supabase.schema('fiscal').from('liquidaciones')
+      .update({ estado: 'conciliado', updated_at: now })
+      .eq('id', pago.liquidacion_id);
+    await logFiscalAudit(req.user.id, {
+      accion: 'pago_conciliar', tabla_afectada: 'pagos', registro_id: id,
+      valor_anterior: { conciliado: false, estado: pago.estado },
+      valor_nuevo: { conciliado: true, estado: 'conciliado' },
+    });
+    return res.json({ pago: pagoUpd });
+  } catch (err) {
+    console.error('[FISCAL] conciliar PUT error:', err.message);
+    return res.status(500).json({ error: 'SERVER_ERROR', message: err.message });
+  }
+});
