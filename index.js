@@ -9154,7 +9154,13 @@ const deliverIncomingCall = async (targetUserId, call) => {
   };
   if (hasAndroidFcm) {
     await sendDirectCallPush();
-    return { channel: 'fcm-direct', delivered: true };
+    // No devolver todavía. `sendPushToUser` también intenta Expo, pero FCM
+    // puede no estar configurado en Render (credencial ausente) o rechazar un
+    // token caducado. Antes se declaraba la llamada "entregada" aquí aunque
+    // ningún teléfono hubiera recibido nada y se evitaba el respaldo de la
+    // Edge Function. La segunda entrega conserva el mismo callId: Android la
+    // reemplaza en la misma notificación, no crea dos llamadas.
+    console.log(`[deliver] Android FCM detectado para ${targetUserId}; verificando respaldo`);
   }
 
   const edgeFnUrl = process.env.SUPABASE_URL
@@ -9173,22 +9179,28 @@ const deliverIncomingCall = async (targetUserId, call) => {
           callerAvatar: call.callerAvatar,
           calleeId:   targetUserId,
           callType:   call.callType || 'audio',
-          offer:      call.offer || null,
+          // El SDP de vídeo suele superar el límite de FCM/Expo. La app lo
+          // recupera por callId antes de contestar; nunca debe ir en un push.
+          offer:      null,
         }),
       });
       if (edgeRes.ok) {
         const r = await edgeRes.json().catch(() => ({}));
         const s = r.results_summary || {};
         if (s.voip_sent > 0) return { channel: 'edge-voip', delivered: true };
-        if (s.fcm_sent > 0 || s.expo_sent > 0) return { channel: 'edge-banner', delivered: true };
+        if (s.fcm_sent > 0 || s.expo_sent > 0) {
+          return { channel: hasAndroidFcm ? 'fcm-direct+edge' : 'edge-banner', delivered: true };
+        }
       }
     } catch (e) {
       console.warn('[deliver] Edge Function falló, se usa banner:', e.message);
     }
   }
 
-  await sendDirectCallPush();
-  return { channel: 'banner', delivered: true };
+  // Si ya se intentó FCM directo, esto conserva la vía Expo como último
+  // respaldo. Si no había FCM, es el envío normal de banner.
+  if (!hasAndroidFcm) await sendDirectCallPush();
+  return { channel: hasAndroidFcm ? 'fcm-direct+expo-fallback' : 'banner', delivered: true };
 };
 
 // Iniciar llamada — caller envía offer + push al destinatario
