@@ -1241,9 +1241,6 @@ app.get('/api/users/:userId/e2e-key', auth, async (req, res) => {
 });
 
 // ── Login QR desde PC ────────────────────────────────────────────────────────
-// Almacén en memoria: sessionId → { token, userId, expiresAt, confirmed }
-const qrLoginSessions = new Map();
-
 // PC llama esto para generar un QR
 app.post('/api/auth/qr-create', async (req, res) => {
   const sessionId = require('crypto').randomBytes(16).toString('hex');
