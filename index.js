@@ -11921,6 +11921,28 @@ app.use('/api/egpay/channel', egpayChannelRoutes.gateway);
 app.use('/api/wallet', egpayChannelRoutes.user);
 app.use('/api/egpay', egpayChannelRoutes.admin);
 
+// ══════════════════════════════════════════════════════════════════
+// EG MÚSICA — mini-app de streaming (artistas, suscripciones, regalías)
+// ══════════════════════════════════════════════════════════════════
+const musicaRoutes = require('./musicaRoutes')({
+  express,
+  supabase,
+  auth,
+  requireAdmin,
+  walletLimiter,
+  money: {
+    debitWallet,
+    creditWallet,
+    checkPinForOperation,
+    pinErrorResponse,
+    walletQuotaError,
+    roundAmount,
+  },
+  notifyMoney,
+  log: console,
+});
+app.use('/api/musica', musicaRoutes);
+
 // Las sesiones caducadas se devuelven al menú en lote: una cola marcada a
 // medias no mueve dinero, pero impediría empezar un recorrido nuevo.
 if (supabase) {
