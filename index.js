@@ -2115,10 +2115,12 @@ app.post('/api/chats/:chatId/avatar', auth, async (req, res) => {
 // ════════════════════════════════════════════════════════════════════
 // Actualizar nombre y/o avatar de un grupo
 // ════════════════════════════════════════════════════════════════════
-app.put('/api/chats/:chatId', auth, async (req, res) => {
+// Nombre, descripción y avatar del grupo. El móvil usa PATCH y el web
+// histórico PUT: mismo handler para los dos.
+const updateGroupInfoHandler = async (req, res) => {
   try {
     const { chatId } = req.params;
-    const { name, avatar_url } = req.body;
+    const { name, avatar_url, description } = req.body;
 
     // Verificar que el usuario es participante del chat
     const { data: part } = await supabase
@@ -2148,6 +2150,9 @@ app.put('/api/chats/:chatId', auth, async (req, res) => {
     if (avatar_url !== undefined && avatar_url !== null) {
       updates.avatar_url = avatar_url;
     }
+    if (description !== undefined) {
+      updates.description = description === null ? null : String(description).trim() || null;
+    }
 
     const { data: updated, error } = await supabase
       .from('chats')
@@ -2163,7 +2168,9 @@ app.put('/api/chats/:chatId', auth, async (req, res) => {
     console.error('Update group error:', e);
     res.status(500).json({ message: e.message });
   }
-});
+};
+app.put('/api/chats/:chatId', auth, updateGroupInfoHandler);
+app.patch('/api/chats/:chatId', auth, updateGroupInfoHandler);
 
 // ════════════════════════════════════════════════════════════════════
 // Obtener participantes de un grupo
@@ -2249,6 +2256,324 @@ app.get('/api/chats/:chatId/participants', auth, async (req, res) => {
     res.json(members);
   } catch (e) {
     console.error('Get participants error:', e);
+    res.status(500).json({ message: e.message });
+  }
+});
+
+// ════════════════════════════════════════════════════════════════════
+// Ficha completa del grupo (GroupInfoModal móvil)
+// GET /info · PATCH /settings · POST /invite-link · POST /leave
+// PUT+PATCH /participants/:userId/role · DELETE /participants/:userId
+// ════════════════════════════════════════════════════════════════════
+
+// Acceso + rol real del usuario en el chat (role de BD; creador = admin).
+// broadcast_mode vive en chats.settings (JSONB): producción no tiene columna
+// propia, así que no se selecciona ni se escribe aparte.
+const groupAccess = async (chatId, userId) => {
+  const { data: myPart } = await supabase
+    .from('chat_participants')
+    .select('id, role')
+    .eq('chat_id', chatId)
+    .eq('user_id', userId)
+    .maybeSingle();
+  if (!myPart) return { forbidden: true };
+  const { data: chat } = await supabase
+    .from('chats')
+    .select('id, type, name, description, avatar_url, created_by, created_at, settings')
+    .eq('id', chatId)
+    .maybeSingle();
+  if (!chat) return { notFound: true };
+  const isCreator = String(chat.created_by) === String(userId);
+  const myRole = myPart.role === 'admin' || isCreator ? 'admin' : 'member';
+  return { chat, myRole, isCreator };
+};
+
+const groupPermissions = (settings = {}) => ({
+  edit_info: settings.edit_info === 'all' ? 'all' : 'admins',
+  add_members: settings.add_members === 'admins' ? 'admins' : 'all',
+  invite_admins_only: settings.invite_admins_only === true,
+});
+
+app.get('/api/chats/:chatId/info', auth, async (req, res) => {
+  try {
+    const { chatId } = req.params;
+    const yoId = String(req.user.id);
+    const access = await groupAccess(chatId, req.user.id);
+    if (access.forbidden) return res.status(403).json({ message: 'No tienes acceso a este chat' });
+    if (access.notFound) return res.status(404).json({ message: 'Chat no encontrado' });
+    const { chat, myRole } = access;
+    const settings = chat.settings || {};
+    const creatorId = chat.created_by ? String(chat.created_by) : null;
+
+    const { data: parts } = await supabase
+      .from('chat_participants')
+      .select('user_id, role')
+      .eq('chat_id', chatId);
+    const userIds = (parts || []).map(p => String(p.user_id));
+    const { data: users } = userIds.length
+      ? await supabase.from('users').select('id, full_name, phone, avatar_url, online_status, last_seen').in('id', userIds)
+      : { data: [] };
+    const usersMap = {};
+    (users || []).forEach(u => { usersMap[String(u.id)] = u; });
+
+    // Visibilidad de última conexión: misma regla que GET /participants
+    const otrosIds = userIds.filter(uid => uid !== yoId);
+    const visMap = {};
+    if (otrosIds.length) {
+      const { data: prefsRows } = await supabase
+        .from('user_preferences')
+        .select('user_id, last_seen_visibility')
+        .in('user_id', otrosIds);
+      (prefsRows || []).forEach(p => { visMap[String(p.user_id)] = p.last_seen_visibility; });
+    }
+    let misContactos = new Set();
+    if (Object.values(visMap).includes('contactos')) {
+      const { data: miaAgenda } = await supabase
+        .from('contacts')
+        .select('contact_user_id')
+        .eq('user_id', req.user.id);
+      misContactos = new Set((miaAgenda || []).map(c => String(c.contact_user_id)));
+    }
+
+    // Djangue vinculado (si el grupo es de tipo djangue)
+    const { data: dj } = await supabase
+      .from('djangue_groups')
+      .select('id, name, logo_url, quota_amount, currency, frequency, current_turn, total_turns, status, period_end_date')
+      .eq('chat_group_id', chatId)
+      .maybeSingle();
+    let djMembers = [];
+    let djContribs = [];
+    if (dj) {
+      const { data: dm } = await supabase
+        .from('djangue_members')
+        .select('user_id, turn_order, status')
+        .eq('group_id', dj.id);
+      djMembers = dm || [];
+      const { data: dc } = await supabase
+        .from('djangue_contributions')
+        .select('user_id, status')
+        .eq('group_id', dj.id)
+        .eq('turn_number', dj.current_turn);
+      djContribs = dc || [];
+    }
+    const djStateFor = (uid) => {
+      if (!dj) return null;
+      const m = djMembers.find(x => String(x.user_id) === uid);
+      if (!m) return null;
+      const c = djContribs.find(x => String(x.user_id) === uid);
+      return {
+        turn_order: m.turn_order ?? null,
+        paid_current_turn: c?.status === 'paid',
+        has_justified: c?.status === 'justified',
+        is_current_beneficiary: m.turn_order != null && m.turn_order === dj.current_turn,
+      };
+    };
+
+    const participants = (parts || []).map(p => {
+      const uid = String(p.user_id);
+      const u = usersMap[uid] || {};
+      const vis = visMap[uid] || 'todos';
+      const oculta = uid !== yoId
+        && (vis === 'nadie' || (vis === 'contactos' && !misContactos.has(uid)));
+      return {
+        user_id: uid,
+        full_name: u.full_name || '',
+        phone: u.phone || '',
+        avatar_url: u.avatar_url || '',
+        role: p.role === 'admin' || uid === creatorId ? 'admin' : 'member',
+        is_creator: uid === creatorId,
+        online_status: oculta ? false : (u.online_status || false),
+        last_seen: oculta ? null : (u.last_seen || null),
+        djangue: djStateFor(uid),
+      };
+    });
+
+    let djangue = null;
+    if (dj) {
+      const benefMember = djMembers.find(m => m.turn_order === dj.current_turn);
+      const benefUser = benefMember ? usersMap[String(benefMember.user_id)] : null;
+      const paidCount = djContribs.filter(c => c.status === 'paid').length;
+      const activeMembers = djMembers.filter(m => m.status !== 'removed').length;
+      djangue = {
+        id: String(dj.id),
+        name: dj.name || chat.name || '',
+        logo_url: dj.logo_url || null,
+        quota_amount: Number(dj.quota_amount) || 0,
+        currency: dj.currency || 'XAF',
+        frequency: dj.frequency || 'monthly',
+        current_turn: dj.current_turn || 1,
+        total_turns: dj.total_turns || activeMembers,
+        status: dj.status || 'active',
+        period_end_date: dj.period_end_date || null,
+        beneficiary: benefMember ? {
+          user_id: String(benefMember.user_id),
+          full_name: benefUser?.full_name || null,
+          avatar_url: benefUser?.avatar_url || null,
+        } : null,
+        paid_count: paidCount,
+        pending_count: Math.max(activeMembers - paidCount, 0),
+        expected_payout: (Number(dj.quota_amount) || 0) * activeMembers,
+        my: djStateFor(yoId),
+      };
+    }
+
+    res.json({
+      id: String(chat.id),
+      type: chat.type || 'group',
+      name: chat.name || '',
+      description: chat.description || null,
+      avatar_url: chat.avatar_url || null,
+      created_by: creatorId,
+      created_at: chat.created_at || null,
+      broadcast_mode: settings.broadcast_mode === true,
+      permissions: groupPermissions(settings),
+      my_role: myRole,
+      participants,
+      djangue,
+    });
+  } catch (e) {
+    console.error('Get group info error:', e);
+    res.status(500).json({ message: e.message });
+  }
+});
+
+app.patch('/api/chats/:chatId/settings', auth, async (req, res) => {
+  try {
+    const { chatId } = req.params;
+    const access = await groupAccess(chatId, req.user.id);
+    if (access.forbidden) return res.status(403).json({ message: 'No tienes acceso a este chat' });
+    if (access.notFound) return res.status(404).json({ message: 'Chat no encontrado' });
+    if (access.myRole !== 'admin') return res.status(403).json({ message: 'Solo los admins pueden cambiar ajustes' });
+    const { chat } = access;
+    const { broadcast_mode, edit_info, add_members, invite_admins_only } = req.body || {};
+    const settings = { ...(chat.settings || {}) };
+    if (broadcast_mode !== undefined) settings.broadcast_mode = !!broadcast_mode;
+    if (edit_info === 'all' || edit_info === 'admins') settings.edit_info = edit_info;
+    if (add_members === 'all' || add_members === 'admins') settings.add_members = add_members;
+    if (invite_admins_only !== undefined) settings.invite_admins_only = !!invite_admins_only;
+    const { error } = await supabase
+      .from('chats')
+      .update({ settings, updated_at: new Date().toISOString() })
+      .eq('id', chatId);
+    if (error) throw error;
+    res.json({
+      permissions: groupPermissions(settings),
+      broadcast_mode: settings.broadcast_mode === true,
+    });
+  } catch (e) {
+    console.error('Patch group settings error:', e);
+    res.status(500).json({ message: e.message });
+  }
+});
+
+app.post('/api/chats/:chatId/invite-link', auth, async (req, res) => {
+  try {
+    const { chatId } = req.params;
+    const access = await groupAccess(chatId, req.user.id);
+    if (access.forbidden) return res.status(403).json({ message: 'No tienes acceso a este chat' });
+    if (access.notFound) return res.status(404).json({ message: 'Chat no encontrado' });
+    const perms = groupPermissions(access.chat.settings || {});
+    if (perms.invite_admins_only && access.myRole !== 'admin')
+      return res.status(403).json({ message: 'Solo los admins pueden generar el enlace' });
+    const settings = { ...(access.chat.settings || {}) };
+    const token = settings.invite_token
+      || Buffer.from(`${chatId}:${Date.now()}`).toString('base64').replace(/[^a-zA-Z0-9]/g, '').slice(0, 20);
+    settings.invite_token = token;
+    await supabase.from('chats').update({ settings }).eq('id', chatId);
+    res.json({ link: `https://egchat.app/join/${token}`, token });
+  } catch (e) {
+    console.error('Invite link error:', e);
+    res.status(500).json({ message: e.message });
+  }
+});
+
+app.post('/api/chats/:chatId/leave', auth, async (req, res) => {
+  try {
+    const { chatId } = req.params;
+    const access = await groupAccess(chatId, req.user.id);
+    if (access.forbidden) return res.status(403).json({ message: 'No tienes acceso a este chat' });
+    if (access.notFound) return res.status(404).json({ message: 'Chat no encontrado' });
+    const { error } = await supabase
+      .from('chat_participants')
+      .delete()
+      .eq('chat_id', chatId)
+      .eq('user_id', req.user.id);
+    if (error) throw error;
+    const { data: remaining } = await supabase
+      .from('chat_participants')
+      .select('user_id, role, joined_at')
+      .eq('chat_id', chatId)
+      .order('joined_at', { ascending: true });
+    if (!remaining || remaining.length === 0) {
+      await supabase.from('chats').delete().eq('id', chatId);
+    } else if (access.isCreator) {
+      // El creador sale: el participante más antiguo hereda el grupo
+      const heredero = remaining.find(p => p.role === 'admin') || remaining[0];
+      await supabase.from('chats').update({ created_by: heredero.user_id }).eq('id', chatId);
+      await supabase.from('chat_participants').update({ role: 'admin' })
+        .eq('chat_id', chatId).eq('user_id', heredero.user_id);
+    }
+    res.json({ ok: true });
+  } catch (e) {
+    console.error('Leave group error:', e);
+    res.status(500).json({ message: e.message });
+  }
+});
+
+// El móvil usa PATCH y el web histórico PUT: mismo handler para los dos.
+const changeParticipantRoleHandler = async (req, res) => {
+  try {
+    const { chatId, userId } = req.params;
+    const access = await groupAccess(chatId, req.user.id);
+    if (access.forbidden) return res.status(403).json({ message: 'No tienes acceso a este chat' });
+    if (access.notFound) return res.status(404).json({ message: 'Chat no encontrado' });
+    if (access.myRole !== 'admin') return res.status(403).json({ message: 'Solo los admins pueden cambiar roles' });
+    const { role } = req.body || {};
+    if (role !== 'admin' && role !== 'member') return res.status(400).json({ message: 'Rol no válido' });
+    if (String(userId) === String(access.chat.created_by))
+      return res.status(400).json({ message: 'No se puede cambiar el rol del creador' });
+    const { data: target } = await supabase
+      .from('chat_participants')
+      .select('id')
+      .eq('chat_id', chatId)
+      .eq('user_id', userId)
+      .maybeSingle();
+    if (!target) return res.status(404).json({ message: 'Ese usuario no es participante' });
+    const { error } = await supabase
+      .from('chat_participants')
+      .update({ role })
+      .eq('chat_id', chatId)
+      .eq('user_id', userId);
+    if (error) throw error;
+    res.json({ ok: true, role });
+  } catch (e) {
+    console.error('Change participant role error:', e);
+    res.status(500).json({ message: e.message });
+  }
+};
+app.put('/api/chats/:chatId/participants/:userId/role', auth, changeParticipantRoleHandler);
+app.patch('/api/chats/:chatId/participants/:userId/role', auth, changeParticipantRoleHandler);
+
+app.delete('/api/chats/:chatId/participants/:userId', auth, async (req, res) => {
+  try {
+    const { chatId, userId } = req.params;
+    const access = await groupAccess(chatId, req.user.id);
+    if (access.forbidden) return res.status(403).json({ message: 'No tienes acceso a este chat' });
+    if (access.notFound) return res.status(404).json({ message: 'Chat no encontrado' });
+    if (access.myRole !== 'admin') return res.status(403).json({ message: 'Solo los admins pueden expulsar' });
+    if (String(userId) === String(access.chat.created_by))
+      return res.status(400).json({ message: 'No se puede expulsar al creador' });
+    if (String(userId) === String(req.user.id))
+      return res.status(400).json({ message: 'Usa salir del grupo para abandonarlo' });
+    const { error } = await supabase
+      .from('chat_participants')
+      .delete()
+      .eq('chat_id', chatId)
+      .eq('user_id', userId);
+    if (error) throw error;
+    res.json({ ok: true });
+  } catch (e) {
+    console.error('Remove participant error:', e);
     res.status(500).json({ message: e.message });
   }
 });
@@ -15132,8 +15457,11 @@ app.post('/api/fiscal/liquidaciones', async (req, res) => {
     return res.status(500).json({ error: 'SERVER_ERROR', message: err.message });
   }
 });
-// POST /api/fiscal/liquidaciones/:id/pagar — inicia el pago EGPay de la
-// liquidación (queda pendiente de integración con la pasarela).
+// POST /api/fiscal/liquidaciones/:id/pagar — cobra la liquidación con EGPay.
+// El dinero se mueve solo con un asiento del libro mayor (clave de
+// idempotencia FISCAL-LIQ-<id>): el importe queda obligado en SYS-SUSPENSE
+// hasta la conciliación con la administración, igual que el pago a un
+// comercio de la plataforma. Al completarse emite recibo y notifica.
 app.post('/api/fiscal/liquidaciones/:id/pagar', async (req, res) => {
   const ctx = await fiscalAuthContext(req, res);
   if (!ctx) return;
@@ -15150,18 +15478,47 @@ app.post('/api/fiscal/liquidaciones/:id/pagar', async (req, res) => {
       throw error;
     }
     if (!liq || !fiscalRowVisible(ctx, liq)) return res.status(404).json({ error: 'NOT_FOUND' });
+
+    // Reintento tras un corte: si ya hay pago completado, se devuelve ese.
+    const { data: pagoPrevio } = await supabase
+      .schema('fiscal')
+      .from('pagos')
+      .select('*')
+      .eq('liquidacion_id', id)
+      .eq('estado', 'completado')
+      .maybeSingle();
+    if (pagoPrevio) {
+      return res.json({ pago: pagoPrevio, ya_pagado: true, balance: await readWalletBalance(req.user.id) });
+    }
+    if (liq.estado === 'pagada') return res.status(409).json({ error: 'LIQUIDACION_YA_PAGADA' });
+
+    const pinCheck = await checkPinForOperation(req.user.id, req.body?.pin);
+    if (!pinCheck.ok) return pinErrorResponse(res, pinCheck.code);
+
+    const importe = roundAmount(liq.importe);
+    if (!(importe > 0)) return res.status(400).json({ error: 'IMPORTE_INVALIDO' });
+    const concepto = liq.concepto || `Liquidación ${id}`;
+    const cargo = await debitWallet(req.user.id, importe, {
+      operation: 'pago_servicio',
+      account: 'SYS-SUSPENSE',
+      concept: `Tasa fiscal: ${concepto}`,
+      key: `FISCAL-LIQ-${id}`,
+      reference: `FISCAL:${id}`,
+    });
+    if (!cargo.ok) return transferErrorResponse(res, cargo.code);
+
     const now = new Date().toISOString();
     const payload = {
       liquidacion_id: id,
-      monto: liq.importe,
+      monto: importe,
       moneda: liq.moneda || 'XAF',
-      estado: 'pendiente',
-      egpay_response: null,
+      estado: 'completado',
+      egpay_response: { journal_id: cargo.journal_id, balance: cargo.balance },
       conciliado: false,
       created_at: now,
       updated_at: now,
     };
-    const { data, error: payErr } = await supabase
+    const { data: pago, error: payErr } = await supabase
       .schema('fiscal')
       .from('pagos')
       .insert(payload)
@@ -15171,12 +15528,47 @@ app.post('/api/fiscal/liquidaciones/:id/pagar', async (req, res) => {
       if (fiscalTableMissing(payErr)) return res.status(403).json({ error: 'Módulo fiscal no configurado' });
       throw payErr;
     }
+    await supabase
+      .schema('fiscal')
+      .from('liquidaciones')
+      .update({ estado: 'pagada', egpay_referencia: String(cargo.journal_id), updated_at: now })
+      .eq('id', id);
+
+    // Recibo del pago (lo sirve GET /api/fiscal/recibos/:pagoId)
+    const numero = `REC-${new Date().getFullYear()}-${String(pago.id).replace(/-/g, '').slice(0, 12).toUpperCase()}`;
+    await supabase.schema('fiscal').from('recibos').insert({
+      pago_id: pago.id,
+      numero,
+      datos_json: {
+        liquidacion_id: id, empresa_id: liq.empresa_id, area_id: liq.area_id,
+        tasa_id: liq.tasa_id || null, concepto, importe, moneda: payload.moneda,
+        egpay_referencia: String(cargo.journal_id), pagado_por: req.user.id, fecha: now,
+      },
+    });
+
+    if (!cargo.already_posted) {
+      await supabase.from('transactions').insert({
+        user_id: req.user.id,
+        type: 'payment',
+        amount: importe,
+        method: 'EGPAY',
+        reference: `FISCAL:${id} · ${String(concepto).slice(0, 120)}`,
+        status: 'completed',
+        ledger_journal_id: cargo.journal_id,
+      });
+    }
     await logFiscalAudit(req.user.id, {
-      accion: 'pago_iniciar', tabla_afectada: 'pagos',
-      registro_id: data ? data.id : null, area_id: liq.area_id, empresa_id: liq.empresa_id,
+      accion: 'pago_completado', tabla_afectada: 'pagos',
+      registro_id: pago.id, area_id: liq.area_id, empresa_id: liq.empresa_id,
       valor_nuevo: payload,
     });
-    return res.status(201).json({ pago: data, pendiente_integracion: true });
+    notifyMoney(
+      req.user.id,
+      'Pago fiscal completado',
+      `${concepto}: ${importe.toLocaleString('es-ES')} ${payload.moneda}`,
+      { amount: importe, transactionId: pago.id },
+    );
+    return res.status(201).json({ pago, balance: cargo.balance, egpay_referencia: String(cargo.journal_id) });
   } catch (err) {
     console.error('[FISCAL] pagar POST error:', err.message);
     return res.status(500).json({ error: 'SERVER_ERROR', message: err.message });
@@ -15254,6 +15646,96 @@ app.get('/api/fiscal/notificaciones', async (req, res) => {
     return res.json({ notificaciones: rows });
   } catch (err) {
     return fiscalMissingResponse(res, err);
+  }
+});
+
+// ── Push global fiscal ─────────────────────────────────────────────
+// Los avisos de fiscal.notificaciones se entregan por APNs/FCM/Web Push
+// con el mismo canal que el resto de la app. Cada aviso se marca sent
+// para no reenviarlo; sin empresa/area el aviso es global (todos los
+// usuarios con rol fiscal).
+const dispatchFiscalPush = async () => {
+  const { data: pending, error } = await supabase
+    .schema('fiscal')
+    .from('notificaciones')
+    .select('*')
+    .eq('sent', false)
+    .order('created_at', { ascending: true })
+    .limit(20);
+  if (error) {
+    if (!fiscalTableMissing(error)) console.warn('[FISCAL] push dispatcher:', error.message);
+    return;
+  }
+  if (!pending || pending.length === 0) return;
+  const { data: roleRows } = await supabase
+    .schema('fiscal')
+    .from('user_roles')
+    .select('user_id, area_id, empresa_id');
+  const roles = roleRows || [];
+  for (const aviso of pending) {
+    let targets;
+    if (aviso.empresa_id) targets = roles.filter(r => String(r.empresa_id) === String(aviso.empresa_id));
+    else if (aviso.area_id) targets = roles.filter(r => String(r.area_id) === String(aviso.area_id));
+    else targets = roles;
+    const userIds = [...new Set(targets.map(r => String(r.user_id)))];
+    for (const uid of userIds) {
+      await sendPushToUser(uid, {
+        title: aviso.titulo || 'Aviso fiscal',
+        body: aviso.mensaje || '',
+        notificationType: 'fiscal',
+        notificacionId: aviso.id,
+        empresaId: aviso.empresa_id || '',
+      });
+    }
+    await supabase
+      .schema('fiscal')
+      .from('notificaciones')
+      .update({ sent: true, sent_at: new Date().toISOString() })
+      .eq('id', aviso.id);
+  }
+};
+setInterval(() => {
+  dispatchFiscalPush().catch(e => console.warn('[FISCAL] push:', e.message));
+}, 60000);
+
+// POST /api/fiscal/notificaciones — el admin central publica un aviso.
+app.post('/api/fiscal/notificaciones', async (req, res) => {
+  const ctx = await fiscalAuthContext(req, res);
+  if (!ctx) return;
+  if (!ctx.isAdmin) return res.status(403).json({ error: 'Permiso insuficiente' });
+  const { empresa_id, area_id, titulo, mensaje } = req.body || {};
+  if (!titulo || !mensaje) return res.status(400).json({ error: 'titulo y mensaje requeridos' });
+  const now = new Date().toISOString();
+  const payload = {
+    empresa_id: empresa_id || null,
+    area_id: area_id || null,
+    titulo: String(titulo).slice(0, 200),
+    mensaje: String(mensaje).slice(0, 2000),
+    leida: false,
+    sent: false,
+    created_at: now,
+  };
+  try {
+    const { data, error } = await supabase
+      .schema('fiscal')
+      .from('notificaciones')
+      .insert(payload)
+      .select()
+      .single();
+    if (error) {
+      if (fiscalTableMissing(error)) return res.status(403).json({ error: 'Módulo fiscal no configurado' });
+      throw error;
+    }
+    await logFiscalAudit(req.user.id, {
+      accion: 'notificacion_crear', tabla_afectada: 'notificaciones',
+      registro_id: data.id, area_id: payload.area_id, empresa_id: payload.empresa_id,
+      valor_nuevo: payload,
+    });
+    dispatchFiscalPush().catch(() => {});
+    return res.status(201).json({ notificacion: data });
+  } catch (err) {
+    console.error('[FISCAL] notificaciones POST error:', err.message);
+    return res.status(500).json({ error: 'SERVER_ERROR', message: err.message });
   }
 });
 // GET /api/fiscal/empresa/:empresaId/usuarios — roles del portal de la empresa.
