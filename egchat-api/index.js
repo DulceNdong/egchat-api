@@ -145,8 +145,8 @@ const auth = (req, res, next) => {
   // Intentar obtener token de múltiples fuentes
   const authHeader = parseBearerToken(req.headers.authorization);
   const xAuthToken = req.headers['x-auth-token'] || '';
-  const queryToken = typeof req.query._t === 'string' ? req.query._t : '';
-  const token = authHeader || xAuthToken || queryToken;
+  // Token por query string solo en authFromQuery (rutas /stream y /sse): evita JWT en URLs/logs
+  const token = authHeader || xAuthToken;
   if (!token) return res.status(401).json({ message: 'Token requerido' });
   try {
     req.user = verifyToken(token);
@@ -256,8 +256,8 @@ app.post('/api/admin/users/update-version', async (req, res) => {
   }
 });
 
-// Reset contraseña por admin
-app.post('/api/admin/reset-password', async (req, res) => {
+// Reset contraseña por admin (JWT super_admin + ADMIN_RESET_KEY)
+app.post('/api/admin/reset-password', auth, async (req, res) => {
   const key = req.headers['x-admin-key'] || req.body?.adminKey;
   if (!key || key !== adminResetKey) return res.status(403).json({ message: 'No autorizado' });
   if (!req.user || req.user.role !== 'super_admin') {
@@ -3824,20 +3824,8 @@ app.post('/api/user/change-password', auth, async (req, res) => {
   res.json({ message: 'Contraseña actualizada' });
 });
 
-// Reset de contraseña por admin (protegido con ADMIN_RESET_KEY)
-app.post('/api/admin/reset-password', async (req, res) => {
-  const key = req.headers['x-admin-key'] || req.body?.adminKey;
-  if (!key || key !== adminResetKey) return res.status(403).json({ message: 'No autorizado' });
-  if (!req.user || req.user.role !== 'super_admin') {
-    return res.status(403).json({ error: 'Acceso denegado' });
-  }
-  const { phone, newPassword } = req.body;
-  if (!phone || !newPassword) return res.status(400).json({ message: 'phone y newPassword requeridos' });
-  const hashed = await bcrypt.hash(newPassword, 10);
-  const { data, error } = await supabase.from('users').update({ password_hash: hashed }).eq('phone', phone).select('id, phone, full_name').single();
-  if (error || !data) return res.status(404).json({ message: 'Usuario no encontrado', error: error?.message });
-  res.json({ message: 'Contraseña reseteada', user: data });
-});
+// /api/admin/reset-password vive en una sola definicion (zona admin, con middleware auth):
+// la segunda definicion que habia aqui era inalcanzable y estaba registrada sin auth.
 
 
 // ════════════════════════════════════════════════════════════════════
@@ -9341,7 +9329,7 @@ app.post('/api/auth/send-verification', async (req, res) => {
           from: fromPhone,
           to: phone
         });
-        console.log(`[SMS] Código enviado a ${phone}: ${code}`);
+        console.log(`[SMS] Código de verificación enviado a ${phone}`);
         return res.json({ message: 'Código enviado', sent: true });
       }
     } catch (twilioError) {
