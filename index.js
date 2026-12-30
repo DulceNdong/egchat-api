@@ -862,7 +862,7 @@ app.put('/api/auth/profile', auth, async (req, res) => {
       .from('users')
       .update({ full_name, avatar_url })
       .eq('id', req.user.id)
-      .select('id, phone, full_name, avatar_url')
+      .select('id, phone, full_name, avatar_url, role')
       .single();
     if (error) throw error;
     res.json(user);
@@ -6159,17 +6159,8 @@ app.post('/api/user/change-password', auth, async (req, res) => {
   res.json({ message: 'Contraseña actualizada' });
 });
 
-// Reset de contraseña por admin (protegido con ADMIN_RESET_KEY)
-app.post('/api/admin/reset-password', async (req, res) => {
-  const key = req.headers['x-admin-key'] || req.body?.adminKey;
-  if (!isAdminKeyValid(key)) return res.status(403).json({ message: 'No autorizado' });
-  const { phone, newPassword } = req.body;
-  if (!phone || !newPassword) return res.status(400).json({ message: 'phone y newPassword requeridos' });
-  const hashed = await bcrypt.hash(newPassword, 10);
-  const { data, error } = await supabase.from('users').update({ password_hash: hashed }).eq('phone', phone).select('id, phone, full_name').single();
-  if (error || !data) return res.status(404).json({ message: 'Usuario no encontrado', error: error?.message });
-  res.json({ message: 'Contraseña reseteada', user: data });
-});
+// Reset de contraseña por admin: definición duplicada eliminada; la ruta vive
+// arriba, junto al resto de rutas de admin, ya con auth + check super_admin.
 
 
 // ════════════════════════════════════════════════════════════════════
