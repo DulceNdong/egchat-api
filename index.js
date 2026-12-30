@@ -301,8 +301,7 @@ const authFromQuery = (req, res, next) => {
 const requireAdmin = (req, res, next) => {
   const authHeader = parseBearerToken(req.headers.authorization);
   const xAuthToken = req.headers['x-auth-token'] || '';
-  const queryT = typeof req.query._t === 'string' ? req.query._t : '';
-  const token = authHeader || xAuthToken || queryT;
+  const token = authHeader || xAuthToken;
   if (!token) return res.status(401).json({ error: 'NO_TOKEN', message: 'Token de administrador requerido' });
   let payload;
   try {
