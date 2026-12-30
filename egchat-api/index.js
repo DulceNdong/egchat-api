@@ -27,10 +27,14 @@ if (process.env.SENTRY_DSN) {
 
 const app = express();
 const PORT = process.env.PORT || 5000;
+// Render sirve tras proxy: sin trust proxy req.ip resuelve a la dirección del proxy
+// para todos los clientes y loginLimiter/registerLimiter se vuelven un bucket global.
+app.set('trust proxy', 1);
+
 if (sentry?.Handlers?.requestHandler) app.use(sentry.Handlers.requestHandler());
 
-const loginLimiter = rateLimit({ windowMs: 60000, max: 5, message: { error: 'Demasiados intentos, espera 1 minuto' } });
-const registerLimiter = rateLimit({ windowMs: 3600000, max: 3, message: { error: 'Demasiados registros desde esta IP' } });
+const loginLimiter = rateLimit({ windowMs: 60000, max: 5, standardHeaders: true, message: { error: 'Demasiados intentos, espera 1 minuto' } });
+const registerLimiter = rateLimit({ windowMs: 3600000, max: 3, standardHeaders: true, message: { error: 'Demasiados registros desde esta IP' } });
 const JWT_SECRET = process.env.JWT_SECRET;
 if (!JWT_SECRET) { console.error('FATAL: JWT_SECRET no configurado'); process.exit(1); }
 
@@ -192,7 +196,8 @@ const emitToUsers = (userIds, payload) => {
   uniq.forEach((id) => emitToUser(id, payload));
 };
 
-const adminResetKey = process.env.ADMIN_RESET_KEY || JWT_SECRET;
+// Sin fallback: si falta ADMIN_RESET_KEY, ninguna comparación de clave puede pasar
+const adminResetKey = process.env.ADMIN_RESET_KEY || null;
 const ADMIN_RESET_MARKER = '00000000-0000-0000-0000-000000000000';
 const resetTable = async (table, column = 'id') => {
   try {
@@ -260,7 +265,10 @@ app.post('/api/admin/users/update-version', async (req, res) => {
 app.post('/api/admin/reset-password', auth, async (req, res) => {
   const key = req.headers['x-admin-key'] || req.body?.adminKey;
   if (!key || key !== adminResetKey) return res.status(403).json({ message: 'No autorizado' });
-  if (!req.user || req.user.role !== 'super_admin') {
+  // Cargar el role real desde users: los tokens emitidos antes de este cambio no
+  // llevan claim role, así que confiar solo en req.user.role dejaría la ruta muerta.
+  const { data: adminUser } = await supabase.from('users').select('id, role').eq('id', req.user.id).maybeSingle();
+  if (!adminUser || adminUser.role !== 'super_admin') {
     return res.status(403).json({ error: 'Acceso denegado' });
   }
   const { phone, newPassword } = req.body;
@@ -406,7 +414,7 @@ app.post('/api/auth/register', registerLimiter, async (req, res) => {
     const { data: user, error } = await supabase
       .from('users')
       .insert({ phone, full_name, password_hash: hashed, avatar_url: profileAvatar })
-      .select('id, phone, full_name, avatar_url')
+      .select('id, phone, full_name, avatar_url, role')
       .single();
 
     if (error) throw error;
@@ -414,7 +422,8 @@ app.post('/api/auth/register', registerLimiter, async (req, res) => {
     // Crear wallet inicial
     await supabase.from('wallets').insert({ user_id: user.id, balance: 5000, currency: 'XAF' });
 
-    const token = jwt.sign({ id: user.id, phone }, JWT_SECRET, { expiresIn: '30d' });
+    // El claim role hace verificable el check super_admin de /api/admin/reset-password
+    const token = jwt.sign({ id: user.id, phone, role: user.role || null }, JWT_SECRET, { expiresIn: '30d' });
     res.status(201).json({ token, user: { ...user, app_version: APP_VERSION } });
   } catch (e) {
     console.error('Register error:', e);
@@ -471,7 +480,7 @@ app.post('/api/auth/login', loginLimiter, async (req, res) => {
       if (!fallback) return res.status(401).json({ message: 'Credenciales incorrectas' });
       const ok = await bcrypt.compare(password, fallback.password_hash);
       if (!ok) return res.status(401).json({ message: 'Credenciales incorrectas' });
-      const token = jwt.sign({ id: fallback.id, phone: fallback.phone }, JWT_SECRET, { expiresIn: '30d' });
+      const token = jwt.sign({ id: fallback.id, phone: fallback.phone, role: fallback.role || null }, JWT_SECRET, { expiresIn: '30d' });
       return res.json({ token, user: { ...fallback, app_version: APP_VERSION } });
     }
 
@@ -485,7 +494,7 @@ app.post('/api/auth/login', loginLimiter, async (req, res) => {
       await supabase.from('users').update({ last_login: new Date().toISOString() }).eq('id', user.id);
     } catch {}
 
-    const token = jwt.sign({ id: user.id, phone }, JWT_SECRET, { expiresIn: '30d' });
+    const token = jwt.sign({ id: user.id, phone, role: user.role || null }, JWT_SECRET, { expiresIn: '30d' });
     res.json({ token, user: { id: user.id, phone: user.phone, full_name: user.full_name, avatar_url: user.avatar_url, app_version: user.app_version || APP_VERSION } });
   } catch (e) {
     console.error('Login error:', e);
