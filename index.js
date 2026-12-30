@@ -23,7 +23,8 @@ const JWT_SECRET = process.env.JWT_SECRET
     .update(`egchat-jwt:${process.env.SUPABASE_SERVICE_KEY || process.env.SUPABASE_URL || 'local'}`)
     .digest('hex');
 if (!process.env.JWT_SECRET) {
-  console.error('[SECURITY] JWT_SECRET no configurado en el entorno; usando secreto derivado.');
+  console.error('[SECURITY] FATAL: JWT_SECRET no configurado. Configura esta variable en el entorno antes de arrancar.');
+  process.exit(1);
 }
 
 const verifyToken = (token) => jwt.verify(token, JWT_SECRET);
