@@ -280,10 +280,12 @@ const auth = (req, res, next) => {
 };
 
 const authFromQuery = (req, res, next) => {
-  const tokenFromQuery = typeof req.query.token === 'string' ? req.query.token : '';
+  // Solo procesar token de query params para rutas de streaming/SSE (SEC-016)
+  const isStreamPath = req.path.includes('/stream') || req.path.includes('/sse');
+  const tokenFromQuery = isStreamPath && typeof req.query.token === 'string' ? req.query.token : '';
   const tokenFromHeader = parseBearerToken(req.headers.authorization);
   const xAuthToken = req.headers['x-auth-token'] || '';
-  const queryT = typeof req.query._t === 'string' ? req.query._t : '';
+  const queryT = isStreamPath && typeof req.query._t === 'string' ? req.query._t : '';
   const token = tokenFromQuery || tokenFromHeader || xAuthToken || queryT;
   if (!token) return res.status(401).json({ message: 'Token requerido' });
   try {
