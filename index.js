@@ -15336,12 +15336,41 @@ app.put('/api/fiscal/inspecciones/:id', async (req, res) => {
   }
 });
 // GET /api/fiscal/tasas — catálogo tarifario del área visible.
+// Con limit: paginación y búsqueda en servidor (catálogo Ley 2025, miles
+// de filas). Sin limit: comportamiento histórico (todo lo visible).
 app.get('/api/fiscal/tasas', async (req, res) => {
   const ctx = await fiscalAuthContext(req, res);
   if (!ctx) return;
-  const { area_id, activa } = req.query;
+  const { area_id, activa, q } = req.query;
   try {
     const areaPermitidas = await fiscalVisibleAreaIds(ctx);
+    if (req.query.limit !== undefined) {
+      const limit = Math.min(Math.max(parseInt(req.query.limit, 10) || 50, 1), 200);
+      const offset = Math.max(parseInt(req.query.offset, 10) || 0, 0);
+      if (areaPermitidas !== null && !areaPermitidas.length) {
+        return res.json({ tasas: [], total: 0, limit, offset });
+      }
+      let query = supabase
+        .schema('fiscal').from('tasas')
+        .select('*', { count: 'exact' })
+        .order('referencia_legal', { ascending: true, nullsFirst: false })
+        .range(offset, offset + limit - 1);
+      if (areaPermitidas !== null) query = query.in('area_id', areaPermitidas);
+      if (area_id) query = query.eq('area_id', area_id);
+      if (activa !== undefined) {
+        query = query.eq('activa', String(activa) === 'true' || String(activa) === '1');
+      }
+      const term = fiscalLikeValue(q).replace(/[(),]/g, '');
+      if (term) {
+        query = query.or(`concepto.ilike.%${term}%,referencia_legal.ilike.%${term}%,descripcion.ilike.%${term}%`);
+      }
+      const { data, error, count } = await query;
+      if (error) {
+        if (fiscalTableMissing(error)) return res.status(403).json({ error: 'Módulo fiscal no configurado' });
+        throw error;
+      }
+      return res.json({ tasas: data || [], total: count || 0, limit, offset });
+    }
     let rows = await fiscalListAll('tasas', 'concepto');
     if (areaPermitidas !== null) rows = rows.filter(r => r.area_id && areaPermitidas.includes(r.area_id));
     if (area_id) rows = rows.filter(r => r.area_id === area_id);
@@ -15375,6 +15404,7 @@ app.post('/api/fiscal/tasas', async (req, res) => {
     unidad_id: b.unidad_id || null,
     unidad_calculo: b.unidad_calculo || null,
     importe: b.importe != null ? Number(b.importe) : null,
+    importe_texto: b.importe_texto || null,
     moneda: b.moneda || 'XAF',
     fundamento_normativo: b.fundamento_normativo || null,
     pagina_referencia: b.pagina_referencia || null,
@@ -15444,12 +15474,23 @@ app.post('/api/fiscal/liquidaciones', async (req, res) => {
     return res.status(403).json({ error: 'Permiso insuficiente' });
   }
   const now = new Date().toISOString();
+  // Exoneración aprobada para la empresa (Art. 13); el importe final
+  // reflejará la bonificación y quedará la base para el recibo.
+  const exo = await fiscalExoneracionAplicable({
+    empresaId, areaId, tasaId: b.tasa_id || null,
+  });
+  const pct = exo ? Math.min(Math.max(Number(exo.porcentaje) || 0, 0), 100) : 0;
+  const importeFinal = roundAmount(importe * (1 - pct / 100));
   const payload = {
     empresa_id: empresaId,
     tasa_id: b.tasa_id || null,
     area_id: areaId,
     concepto,
-    importe,
+    importe: importeFinal,
+    base_importe: importe,
+    exoneracion_id: exo ? exo.id : null,
+    exoneracion_pct: exo ? pct : null,
+    fecha_limite: b.fecha_limite || fiscalFechaLimiteDefault(now),
     moneda: b.moneda || 'XAF',
     estado: 'pendiente',
     egpay_referencia: null,
@@ -15473,6 +15514,10 @@ app.post('/api/fiscal/liquidaciones', async (req, res) => {
       registro_id: data ? data.id : null, area_id: areaId, empresa_id: empresaId,
       valor_nuevo: payload,
     });
+    if (data && importeFinal <= 0 && exo) {
+      await fiscalCerrarExonerada(req, data, exo);
+      data.estado = 'confirmado';
+    }
     return res.status(201).json({ liquidacion: data });
   } catch (err) {
     console.error('[FISCAL] liquidaciones POST error:', err.message);
@@ -15504,6 +15549,121 @@ app.post('/api/fiscal/liquidaciones/:id/pagar', async (req, res) => {
   }
 });
 
+// ── FASE 05: exoneraciones (Art. 13) y recargos ───────────────────
+// Plazo de pago voluntario por defecto al liquidar (días).
+const FISCAL_DIAS_PAGO_VOLUNTARIO = 30;
+
+function fiscalFechaLimiteDefault(nowIso) {
+  const d = new Date(nowIso);
+  d.setDate(d.getDate() + FISCAL_DIAS_PAGO_VOLUNTARIO);
+  return d.toISOString().slice(0, 10);
+}
+
+// Exoneración aprobada y vigente más específica para el sujeto y el
+// ámbito (tasa > área > global). Las plantillas sin sujeto no aplican:
+// la administración debe otorgarlas a una empresa/ciudadano concreta.
+async function fiscalExoneracionAplicable({ empresaId, ciudadanoId, areaId, tasaId }) {
+  try {
+    let query = supabase.schema('fiscal').from('exoneraciones').select('*').eq('estado', 'aprobada');
+    if (empresaId) query = query.eq('empresa_id', empresaId);
+    else if (ciudadanoId) query = query.eq('ciudadano_id', ciudadanoId);
+    else return null;
+    const { data, error } = await query;
+    if (error) { if (fiscalTableMissing(error)) return null; throw error; }
+    const hoy = new Date().toISOString().slice(0, 10);
+    const candidatas = (data || []).filter(e =>
+      (!e.vigente_desde || String(e.vigente_desde).slice(0, 10) <= hoy) &&
+      (!e.vigente_hasta || String(e.vigente_hasta).slice(0, 10) >= hoy) &&
+      (!e.tasa_id || e.tasa_id === tasaId) &&
+      (!e.area_id || e.area_id === areaId)
+    );
+    if (!candidatas.length) return null;
+    const score = e => (e.tasa_id ? 4 : 0) + (e.area_id ? 2 : 0);
+    candidatas.sort((a, b) => score(b) - score(a) || Number(b.porcentaje) - Number(a.porcentaje));
+    return candidatas[0];
+  } catch (err) {
+    console.error('[FISCAL] exoneracion aplicable error:', err.message);
+    return null;
+  }
+}
+
+// Regla de recargo activa y vigente más específica para la liquidación.
+async function fiscalRecargoAplicable(liq) {
+  try {
+    const { data, error } = await supabase.schema('fiscal').from('recargos').select('*').eq('activo', true);
+    if (error) { if (fiscalTableMissing(error)) return null; throw error; }
+    const hoy = new Date().toISOString().slice(0, 10);
+    const candidatas = (data || []).filter(r =>
+      (!r.vigente_desde || String(r.vigente_desde).slice(0, 10) <= hoy) &&
+      (!r.vigente_hasta || String(r.vigente_hasta).slice(0, 10) >= hoy) &&
+      (!r.tasa_id || r.tasa_id === liq.tasa_id) &&
+      (!r.area_id || r.area_id === liq.area_id)
+    );
+    if (!candidatas.length) return null;
+    const score = r => (r.tasa_id ? 4 : 0) + (r.area_id ? 2 : 0);
+    candidatas.sort((a, b) => score(b) - score(a) || Number(b.valor) - Number(a.valor));
+    return candidatas[0];
+  } catch (err) {
+    console.error('[FISCAL] recargo aplicable error:', err.message);
+    return null;
+  }
+}
+
+// Recargo en XAF si la liquidación se paga fuera de plazo (+ días de gracia).
+async function fiscalRecargoDeLiquidacion(liq) {
+  if (!liq.fecha_limite) return { recargo: 0, regla: null };
+  const regla = await fiscalRecargoAplicable(liq);
+  if (!regla) return { recargo: 0, regla: null };
+  const limite = new Date(`${String(liq.fecha_limite).slice(0, 10)}T23:59:59Z`);
+  limite.setDate(limite.getDate() + (regla.dias_gracia || 0));
+  if (Date.now() <= limite.getTime()) return { recargo: 0, regla: null };
+  const base = Number(liq.importe) || 0;
+  const recargo = regla.tipo === 'fijo'
+    ? roundAmount(Number(regla.valor))
+    : roundAmount(base * Number(regla.valor) / 100);
+  return { recargo: Math.max(recargo, 0), regla };
+}
+
+// Cierra una liquidación exonerada al 100%: pago a cero + recibo, sin EGPay.
+async function fiscalCerrarExonerada(req, liq, exo) {
+  const now = new Date().toISOString();
+  const { data: pago, error } = await supabase.schema('fiscal').from('pagos').insert({
+    liquidacion_id: liq.id,
+    monto: 0,
+    moneda: liq.moneda || 'XAF',
+    estado: 'completado',
+    egpay_response: {
+      exoneracion_id: exo.id,
+      exoneracion_pct: Number(exo.porcentaje),
+      exoneracion_nombre: exo.nombre,
+    },
+    conciliado: true,
+    created_at: now,
+    updated_at: now,
+  }).select().single();
+  if (error) throw error;
+  await supabase.schema('fiscal').from('liquidaciones')
+    .update({ estado: 'confirmado', updated_at: now }).eq('id', liq.id);
+  const numero = `REC-${new Date().getFullYear()}-${String(pago.id).replace(/-/g, '').slice(0, 12).toUpperCase()}`;
+  await supabase.schema('fiscal').from('recibos').insert({
+    pago_id: pago.id,
+    numero,
+    datos_json: {
+      liquidacion_id: liq.id, empresa_id: liq.empresa_id, ciudadano_id: liq.ciudadano_id,
+      area_id: liq.area_id, tasa_id: liq.tasa_id || null, concepto: liq.concepto,
+      importe: 0, base_importe: Number(liq.base_importe ?? liq.importe) || 0,
+      exoneracion_id: exo.id, exoneracion_pct: Number(exo.porcentaje), exoneracion_nombre: exo.nombre,
+      moneda: liq.moneda || 'XAF', pagado_por: req.user.id, fecha: now,
+    },
+  });
+  await logFiscalAudit(req.user.id, {
+    accion: 'liquidacion_exonerada', tabla_afectada: 'liquidaciones',
+    registro_id: liq.id, area_id: liq.area_id, empresa_id: liq.empresa_id,
+    valor_nuevo: { exoneracion_id: exo.id, porcentaje: exo.porcentaje },
+  });
+  return pago;
+}
+
 // Núcleo de cobro compartido por los portales empresarial y ciudadano.
 // El dinero se mueve solo con un asiento del libro mayor (clave de
 // idempotencia FISCAL-LIQ-<id>): el importe queda obligado en SYS-SUSPENSE
@@ -15524,12 +15684,18 @@ async function cobrarLiquidacionFiscal(req, res, liq) {
       return res.json({ pago: pagoPrevio, ya_pagado: true, balance: await readWalletBalance(req.user.id) });
     }
     if (liq.estado === 'pagada') return res.status(409).json({ error: 'LIQUIDACION_YA_PAGADA' });
+    if (liq.estado === 'confirmado') {
+      return res.status(409).json({ error: 'LIQUIDACION_EXONERADA', message: 'Liquidación exonerada: no requiere pago.' });
+    }
 
     const pinCheck = await checkPinForOperation(req.user.id, req.body?.pin);
     if (!pinCheck.ok) return pinErrorResponse(res, pinCheck.code);
 
-    const importe = roundAmount(liq.importe);
-    if (!(importe > 0)) return res.status(400).json({ error: 'IMPORTE_INVALIDO' });
+    const base = roundAmount(liq.importe);
+    if (!(base > 0)) return res.status(400).json({ error: 'IMPORTE_INVALIDO' });
+    // Recargo por pago fuera del plazo voluntario (+ días de gracia).
+    const { recargo, regla: recargoRegla } = await fiscalRecargoDeLiquidacion(liq);
+    const importe = roundAmount(base + recargo);
     const concepto = liq.concepto || `Liquidación ${id}`;
     const cargo = await debitWallet(req.user.id, importe, {
       operation: 'pago_servicio',
@@ -15546,7 +15712,12 @@ async function cobrarLiquidacionFiscal(req, res, liq) {
       monto: importe,
       moneda: liq.moneda || 'XAF',
       estado: 'completado',
-      egpay_response: { journal_id: cargo.journal_id, balance: cargo.balance },
+      egpay_response: {
+        journal_id: cargo.journal_id, balance: cargo.balance,
+        base_importe: base, recargo_importe: recargo,
+        recargo_id: recargoRegla ? recargoRegla.id : null,
+        recargo_nombre: recargoRegla ? recargoRegla.nombre : null,
+      },
       conciliado: false,
       created_at: now,
       updated_at: now,
@@ -15564,7 +15735,13 @@ async function cobrarLiquidacionFiscal(req, res, liq) {
     await supabase
       .schema('fiscal')
       .from('liquidaciones')
-      .update({ estado: 'pagada', egpay_referencia: String(cargo.journal_id), updated_at: now })
+      .update({
+        estado: 'pagada',
+        recargo_importe: recargo,
+        recargo_id: recargoRegla ? recargoRegla.id : null,
+        egpay_referencia: String(cargo.journal_id),
+        updated_at: now,
+      })
       .eq('id', id);
 
     // Recibo del pago (lo sirve GET /api/fiscal/recibos/:pagoId)
@@ -15575,6 +15752,9 @@ async function cobrarLiquidacionFiscal(req, res, liq) {
       datos_json: {
         liquidacion_id: id, empresa_id: liq.empresa_id, area_id: liq.area_id,
         tasa_id: liq.tasa_id || null, concepto, importe, moneda: payload.moneda,
+        base_importe: base, recargo_importe: recargo,
+        recargo_nombre: recargoRegla ? recargoRegla.nombre : null,
+        exoneracion_id: liq.exoneracion_id || null, exoneracion_pct: liq.exoneracion_pct ?? null,
         egpay_referencia: String(cargo.journal_id), pagado_por: req.user.id, fecha: now,
       },
     });
@@ -15862,6 +16042,7 @@ app.put('/api/fiscal/tasas/:id', async (req, res) => {
     ...(b.descripcion != null ? { descripcion: b.descripcion } : {}),
     ...(b.unidad_calculo != null ? { unidad_calculo: b.unidad_calculo } : {}),
     ...(Object.prototype.hasOwnProperty.call(b, 'importe') ? { importe: b.importe != null ? Number(b.importe) : null } : {}),
+    ...(Object.prototype.hasOwnProperty.call(b, 'importe_texto') ? { importe_texto: b.importe_texto } : {}),
     ...(b.moneda != null ? { moneda: b.moneda } : {}),
     ...(b.fundamento_normativo != null ? { fundamento_normativo: b.fundamento_normativo } : {}),
     ...(b.referencia_legal != null ? { referencia_legal: b.referencia_legal } : {}),
@@ -15872,6 +16053,31 @@ app.put('/api/fiscal/tasas/:id', async (req, res) => {
     updated_at: now,
   };
   try {
+    // Si cambia el importe o la vigencia, se conserva la versión anterior
+    // en tasas_versiones y se incrementa la versión de la tasa.
+    const { data: previa } = await supabase
+      .schema('fiscal').from('tasas').select('*').eq('id', id).single();
+    const cambiaTarifa = previa && (
+      (Object.prototype.hasOwnProperty.call(b, 'importe') &&
+        (b.importe != null ? Number(b.importe) : null) !== (previa.importe != null ? Number(previa.importe) : null)) ||
+      (Object.prototype.hasOwnProperty.call(b, 'importe_texto') &&
+        (b.importe_texto ?? null) !== (previa.importe_texto ?? null)) ||
+      (b.vigente_desde != null && String(b.vigente_desde).slice(0, 10) !== String(previa.vigente_desde || '').slice(0, 10)) ||
+      (b.vigente_hasta != null && String(b.vigente_hasta).slice(0, 10) !== String(previa.vigente_hasta || '').slice(0, 10))
+    );
+    if (cambiaTarifa) {
+      updates.version = (previa.version || 1) + 1;
+      const { error: verErr } = await supabase.schema('fiscal').from('tasas_versiones').insert({
+        tasa_id: id,
+        version: previa.version || 1,
+        importe: previa.importe,
+        moneda: previa.moneda,
+        vigente_desde: previa.vigente_desde,
+        vigente_hasta: previa.vigente_hasta,
+        created_by: req.user.id,
+      });
+      if (verErr && !fiscalTableMissing(verErr)) throw verErr;
+    }
     const { data, error } = await supabase
       .schema('fiscal').from('tasas').update(updates).eq('id', id).select().single();
     if (error) {
@@ -15996,6 +16202,10 @@ app.get('/api/fiscal/recibos/:pagoId', async (req, res) => {
         fecha_pago: pago.created_at,
         fecha_conciliacion: pago.updated_at || null,
         estado: pago.estado,
+        base_importe: (pago.egpay_response && pago.egpay_response.base_importe) ?? liq.base_importe ?? pago.monto,
+        recargo_importe: (pago.egpay_response && pago.egpay_response.recargo_importe) ?? liq.recargo_importe ?? 0,
+        recargo_nombre: (pago.egpay_response && pago.egpay_response.recargo_nombre) || null,
+        exoneracion_pct: liq.exoneracion_pct ?? null,
       },
     });
   } catch (err) {
@@ -16158,23 +16368,33 @@ app.post('/api/fiscal/ciudadano/liquidaciones', async (req, res) => {
       return res.status(400).json({ error: 'TASA_EXENTA', message: 'Esta tasa es exenta o gratuita: no requiere pago.' });
     }
 
-    // Idempotencia: si ya hay una liquidación pendiente de esta tasa, se reutiliza.
+    // Idempotencia: si ya hay una liquidación pendiente o exonerada de
+    // esta tasa, se reutiliza.
     const { data: previas } = await supabase
       .schema('fiscal').from('liquidaciones')
       .select('*')
-      .eq('ciudadano_id', ctx.user.id).eq('tasa_id', tasaId).eq('estado', 'pendiente')
+      .eq('ciudadano_id', ctx.user.id).eq('tasa_id', tasaId).in('estado', ['pendiente', 'confirmado'])
       .order('created_at', { ascending: false })
       .limit(1);
     if (previas && previas.length) return res.json({ liquidacion: previas[0], ya_existente: true });
 
     const now = new Date().toISOString();
+    const exo = await fiscalExoneracionAplicable({
+      ciudadanoId: ctx.user.id, areaId: tasa.area_id, tasaId,
+    });
+    const pct = exo ? Math.min(Math.max(Number(exo.porcentaje) || 0, 0), 100) : 0;
+    const importeFinal = roundAmount(importe * (1 - pct / 100));
     const payload = {
       empresa_id: null,
       ciudadano_id: ctx.user.id,
       tasa_id: tasaId,
       area_id: tasa.area_id,
       concepto: tasa.concepto,
-      importe,
+      importe: importeFinal,
+      base_importe: importe,
+      exoneracion_id: exo ? exo.id : null,
+      exoneracion_pct: exo ? pct : null,
+      fecha_limite: fiscalFechaLimiteDefault(now),
       moneda: tasa.moneda || 'XAF',
       estado: 'pendiente',
       egpay_referencia: null,
@@ -16193,6 +16413,10 @@ app.post('/api/fiscal/ciudadano/liquidaciones', async (req, res) => {
       registro_id: data ? data.id : null, area_id: tasa.area_id,
       valor_nuevo: payload,
     });
+    if (data && importeFinal <= 0 && exo) {
+      await fiscalCerrarExonerada(req, data, exo);
+      data.estado = 'confirmado';
+    }
     return res.status(201).json({ liquidacion: data });
   } catch (err) {
     console.error('[FISCAL] ciudadano liquidaciones POST error:', err.message);
@@ -16241,7 +16465,24 @@ app.get('/api/fiscal/ciudadano/liquidaciones/:id', async (req, res) => {
       .eq('liquidacion_id', data.id).eq('estado', 'completado')
       .order('created_at', { ascending: false })
       .limit(1);
-    return res.json({ liquidacion: data, pago: (pagos && pagos[0]) || null });
+    let exoneracionNombre = null;
+    if (data.exoneracion_id) {
+      const { data: exo } = await supabase
+        .schema('fiscal').from('exoneraciones').select('nombre').eq('id', data.exoneracion_id).maybeSingle();
+      if (exo) exoneracionNombre = exo.nombre;
+    }
+    // Recargo estimado si se pagara hoy (solo informativo antes del pago).
+    let recargoEstimado = null;
+    if (data.estado === 'pendiente') {
+      const { recargo, regla } = await fiscalRecargoDeLiquidacion(data);
+      if (recargo > 0 && regla) recargoEstimado = { importe: recargo, nombre: regla.nombre };
+    }
+    return res.json({
+      liquidacion: data,
+      pago: (pagos && pagos[0]) || null,
+      exoneracion_nombre: exoneracionNombre,
+      recargo_estimado: recargoEstimado,
+    });
   } catch (err) {
     console.error('[FISCAL] ciudadano liquidacion detalle error:', err.message);
     return res.status(500).json({ error: 'SERVER_ERROR', message: err.message });
@@ -16306,10 +16547,325 @@ app.get('/api/fiscal/ciudadano/recibos/:pagoId', async (req, res) => {
         area_nombre: areaNombre,
         egpay_referencia: liq.egpay_referencia || datos.egpay_referencia || null,
         conciliado: !!pago.conciliado,
+        base_importe: datos.base_importe ?? (pago.egpay_response && pago.egpay_response.base_importe) ?? liq.base_importe ?? pago.monto,
+        recargo_importe: datos.recargo_importe ?? (pago.egpay_response && pago.egpay_response.recargo_importe) ?? liq.recargo_importe ?? 0,
+        recargo_nombre: datos.recargo_nombre || (pago.egpay_response && pago.egpay_response.recargo_nombre) || null,
+        exoneracion_pct: datos.exoneracion_pct ?? liq.exoneracion_pct ?? null,
+        exoneracion_nombre: datos.exoneracion_nombre || null,
       },
     });
   } catch (err) {
     console.error('[FISCAL] ciudadano recibo error:', err.message);
+    return res.status(500).json({ error: 'SERVER_ERROR', message: err.message });
+  }
+});
+
+// ══ FASE 05 · RECARGOS Y EXONERACIONES (administración) ══════════
+
+// GET /api/fiscal/recargos — central: todas; dept: su área + globales.
+app.get('/api/fiscal/recargos', async (req, res) => {
+  const ctx = await fiscalAuthContext(req, res);
+  if (!ctx) return;
+  try {
+    const { data, error } = await supabase
+      .schema('fiscal').from('recargos').select('*').order('created_at', { ascending: false });
+    if (error) {
+      if (fiscalTableMissing(error)) return res.json({ recargos: [] });
+      throw error;
+    }
+    let rows = data || [];
+    if (!ctx.isAdmin) rows = rows.filter(r => !r.area_id || ctx.areaIds.includes(r.area_id));
+    return res.json({ recargos: rows });
+  } catch (err) {
+    return fiscalMissingResponse(res, err);
+  }
+});
+
+// POST /api/fiscal/recargos — solo administración central.
+app.post('/api/fiscal/recargos', async (req, res) => {
+  const ctx = await fiscalAuthContext(req, res);
+  if (!ctx) return;
+  if (!ctx.isAdmin) return res.status(403).json({ error: 'Permiso insuficiente' });
+  const b = req.body || {};
+  const nombre = String(b.nombre || '').trim();
+  const tipo = b.tipo === 'fijo' ? 'fijo' : 'porcentaje';
+  const valor = Number(b.valor);
+  if (!nombre) return res.status(400).json({ error: 'nombre requerido' });
+  if (!Number.isFinite(valor) || valor < 0) return res.status(400).json({ error: 'valor inválido' });
+  if (tipo === 'porcentaje' && valor > 100) return res.status(400).json({ error: 'El porcentaje no puede exceder 100' });
+  const now = new Date().toISOString();
+  const payload = {
+    nombre,
+    descripcion: b.descripcion || null,
+    tipo,
+    valor,
+    area_id: b.area_id || null,
+    tasa_id: b.tasa_id || null,
+    dias_gracia: Math.max(parseInt(b.dias_gracia, 10) || 0, 0),
+    fundamento_normativo: b.fundamento_normativo || null,
+    vigente_desde: b.vigente_desde || now.slice(0, 10),
+    vigente_hasta: b.vigente_hasta || null,
+    activo: b.activo === undefined ? true : !!b.activo,
+    created_at: now,
+    updated_at: now,
+    created_by: req.user.id,
+  };
+  try {
+    const { data, error } = await supabase
+      .schema('fiscal').from('recargos').insert(payload).select().single();
+    if (error) {
+      if (fiscalTableMissing(error)) return res.status(403).json({ error: 'Módulo fiscal no configurado' });
+      throw error;
+    }
+    await logFiscalAudit(req.user.id, {
+      accion: 'recargo_crear', tabla_afectada: 'recargos',
+      registro_id: data.id, area_id: payload.area_id, valor_nuevo: payload,
+    });
+    return res.status(201).json({ recargo: data });
+  } catch (err) {
+    console.error('[FISCAL] recargos POST error:', err.message);
+    return res.status(500).json({ error: 'SERVER_ERROR', message: err.message });
+  }
+});
+
+// PUT /api/fiscal/recargos/:id — solo administración central.
+app.put('/api/fiscal/recargos/:id', async (req, res) => {
+  const ctx = await fiscalAuthContext(req, res);
+  if (!ctx) return;
+  if (!ctx.isAdmin) return res.status(403).json({ error: 'Permiso insuficiente' });
+  const { id } = req.params;
+  const b = req.body || {};
+  if (b.valor !== undefined) {
+    const valor = Number(b.valor);
+    if (!Number.isFinite(valor) || valor < 0) return res.status(400).json({ error: 'valor inválido' });
+    const tipo = b.tipo === 'fijo' ? 'fijo' : (b.tipo === 'porcentaje' ? 'porcentaje' : null);
+    if ((tipo || 'porcentaje') === 'porcentaje' && valor > 100) {
+      return res.status(400).json({ error: 'El porcentaje no puede exceder 100' });
+    }
+  }
+  const now = new Date().toISOString();
+  const updates = {
+    ...(b.nombre != null ? { nombre: String(b.nombre).trim() } : {}),
+    ...(b.descripcion != null ? { descripcion: b.descripcion } : {}),
+    ...(b.tipo != null ? { tipo: b.tipo === 'fijo' ? 'fijo' : 'porcentaje' } : {}),
+    ...(b.valor !== undefined ? { valor: Number(b.valor) } : {}),
+    ...(Object.prototype.hasOwnProperty.call(b, 'area_id') ? { area_id: b.area_id || null } : {}),
+    ...(Object.prototype.hasOwnProperty.call(b, 'tasa_id') ? { tasa_id: b.tasa_id || null } : {}),
+    ...(b.dias_gracia !== undefined ? { dias_gracia: Math.max(parseInt(b.dias_gracia, 10) || 0, 0) } : {}),
+    ...(b.fundamento_normativo != null ? { fundamento_normativo: b.fundamento_normativo } : {}),
+    ...(b.vigente_desde != null ? { vigente_desde: b.vigente_desde } : {}),
+    ...(Object.prototype.hasOwnProperty.call(b, 'vigente_hasta') ? { vigente_hasta: b.vigente_hasta || null } : {}),
+    ...(b.activo != null ? { activo: !!b.activo } : {}),
+    updated_at: now,
+  };
+  try {
+    const { data: previa } = await supabase.schema('fiscal').from('recargos').select('*').eq('id', id).single();
+    const { data, error } = await supabase
+      .schema('fiscal').from('recargos').update(updates).eq('id', id).select().single();
+    if (error) {
+      if (fiscalTableMissing(error)) return res.status(403).json({ error: 'Módulo fiscal no configurado' });
+      throw error;
+    }
+    if (!data) return res.status(404).json({ error: 'NOT_FOUND' });
+    await logFiscalAudit(req.user.id, {
+      accion: 'recargo_editar', tabla_afectada: 'recargos', registro_id: id,
+      valor_anterior: previa, valor_nuevo: updates,
+    });
+    return res.json({ recargo: data });
+  } catch (err) {
+    console.error('[FISCAL] recargos PUT error:', err.message);
+    return res.status(500).json({ error: 'SERVER_ERROR', message: err.message });
+  }
+});
+
+// DELETE /api/fiscal/recargos/:id — solo administración central.
+app.delete('/api/fiscal/recargos/:id', async (req, res) => {
+  const ctx = await fiscalAuthContext(req, res);
+  if (!ctx) return;
+  if (!ctx.isAdmin) return res.status(403).json({ error: 'Permiso insuficiente' });
+  const { id } = req.params;
+  try {
+    const { data: previa, error } = await supabase
+      .schema('fiscal').from('recargos').delete().eq('id', id).select().single();
+    if (error) {
+      if (fiscalTableMissing(error)) return res.status(403).json({ error: 'Módulo fiscal no configurado' });
+      throw error;
+    }
+    if (!previa) return res.status(404).json({ error: 'NOT_FOUND' });
+    await logFiscalAudit(req.user.id, {
+      accion: 'recargo_eliminar', tabla_afectada: 'recargos', registro_id: id,
+      valor_anterior: previa,
+    });
+    return res.json({ ok: true });
+  } catch (err) {
+    console.error('[FISCAL] recargos DELETE error:', err.message);
+    return res.status(500).json({ error: 'SERVER_ERROR', message: err.message });
+  }
+});
+
+// GET /api/fiscal/exoneraciones — central: todas; dept: plantillas y su
+// área; empresa: solo las otorgadas a ella.
+app.get('/api/fiscal/exoneraciones', async (req, res) => {
+  const ctx = await fiscalAuthContext(req, res);
+  if (!ctx) return;
+  const { estado, empresa_id, ciudadano_id } = req.query;
+  try {
+    let query = supabase.schema('fiscal').from('exoneraciones').select('*').order('created_at', { ascending: false });
+    if (estado) query = query.eq('estado', String(estado));
+    if (empresa_id) query = query.eq('empresa_id', String(empresa_id));
+    if (ciudadano_id) query = query.eq('ciudadano_id', String(ciudadano_id));
+    const { data, error } = await query;
+    if (error) {
+      if (fiscalTableMissing(error)) return res.json({ exoneraciones: [] });
+      throw error;
+    }
+    let rows = data || [];
+    if (!ctx.isAdmin) {
+      rows = rows.filter(r => {
+        if (r.empresa_id) return ctx.empresaIds.includes(r.empresa_id);
+        if (r.ciudadano_id) return false;
+        return !r.area_id || ctx.areaIds.includes(r.area_id);
+      });
+    }
+    return res.json({ exoneraciones: rows });
+  } catch (err) {
+    return fiscalMissingResponse(res, err);
+  }
+});
+
+// POST /api/fiscal/exoneraciones — solo administración central.
+// Sin sujeto = plantilla general; con empresa_id/ciudadano_id = otorgada.
+app.post('/api/fiscal/exoneraciones', async (req, res) => {
+  const ctx = await fiscalAuthContext(req, res);
+  if (!ctx) return;
+  if (!ctx.isAdmin) return res.status(403).json({ error: 'Permiso insuficiente' });
+  const b = req.body || {};
+  const nombre = String(b.nombre || '').trim();
+  const fundamento = String(b.fundamento_normativo || '').trim();
+  const porcentaje = Number(b.porcentaje);
+  if (!nombre) return res.status(400).json({ error: 'nombre requerido' });
+  if (!fundamento) return res.status(400).json({ error: 'fundamento_normativo requerido (Art. 13)' });
+  if (!Number.isFinite(porcentaje) || porcentaje < 0 || porcentaje > 100) {
+    return res.status(400).json({ error: 'porcentaje debe estar entre 0 y 100' });
+  }
+  if (b.empresa_id && b.ciudadano_id) {
+    return res.status(400).json({ error: 'Indica empresa o ciudadano, no ambos' });
+  }
+  const estado = b.estado === 'aprobada' ? 'aprobada' : 'pendiente';
+  const now = new Date().toISOString();
+  const payload = {
+    nombre,
+    descripcion: b.descripcion || null,
+    beneficiario_tipo: String(b.beneficiario_tipo || 'social'),
+    porcentaje,
+    empresa_id: b.empresa_id || null,
+    ciudadano_id: b.ciudadano_id || null,
+    area_id: b.area_id || null,
+    tasa_id: b.tasa_id || null,
+    fundamento_normativo: fundamento,
+    requiere_acreditacion: !!b.requiere_acreditacion,
+    estado,
+    aprobada_por: estado === 'aprobada' ? req.user.id : null,
+    fecha_aprobacion: estado === 'aprobada' ? now : null,
+    vigente_desde: b.vigente_desde || now.slice(0, 10),
+    vigente_hasta: b.vigente_hasta || null,
+    created_at: now,
+    updated_at: now,
+    created_by: req.user.id,
+  };
+  try {
+    const { data, error } = await supabase
+      .schema('fiscal').from('exoneraciones').insert(payload).select().single();
+    if (error) {
+      if (fiscalTableMissing(error)) return res.status(403).json({ error: 'Módulo fiscal no configurado' });
+      throw error;
+    }
+    await logFiscalAudit(req.user.id, {
+      accion: 'exoneracion_crear', tabla_afectada: 'exoneraciones',
+      registro_id: data.id, area_id: payload.area_id, empresa_id: payload.empresa_id,
+      valor_nuevo: payload,
+    });
+    return res.status(201).json({ exoneracion: data });
+  } catch (err) {
+    console.error('[FISCAL] exoneraciones POST error:', err.message);
+    return res.status(500).json({ error: 'SERVER_ERROR', message: err.message });
+  }
+});
+
+// PUT /api/fiscal/exoneraciones/:id — editar, aprobar, rechazar o revocar.
+app.put('/api/fiscal/exoneraciones/:id', async (req, res) => {
+  const ctx = await fiscalAuthContext(req, res);
+  if (!ctx) return;
+  if (!ctx.isAdmin) return res.status(403).json({ error: 'Permiso insuficiente' });
+  const { id } = req.params;
+  const b = req.body || {};
+  if (b.porcentaje !== undefined) {
+    const p = Number(b.porcentaje);
+    if (!Number.isFinite(p) || p < 0 || p > 100) {
+      return res.status(400).json({ error: 'porcentaje debe estar entre 0 y 100' });
+    }
+  }
+  const ESTADOS = ['pendiente', 'aprobada', 'rechazada', 'revocada'];
+  if (b.estado != null && !ESTADOS.includes(b.estado)) {
+    return res.status(400).json({ error: 'estado inválido' });
+  }
+  const now = new Date().toISOString();
+  const updates = {
+    ...(b.nombre != null ? { nombre: String(b.nombre).trim() } : {}),
+    ...(b.descripcion != null ? { descripcion: b.descripcion } : {}),
+    ...(b.beneficiario_tipo != null ? { beneficiario_tipo: String(b.beneficiario_tipo) } : {}),
+    ...(b.porcentaje !== undefined ? { porcentaje: Number(b.porcentaje) } : {}),
+    ...(Object.prototype.hasOwnProperty.call(b, 'empresa_id') ? { empresa_id: b.empresa_id || null } : {}),
+    ...(Object.prototype.hasOwnProperty.call(b, 'ciudadano_id') ? { ciudadano_id: b.ciudadano_id || null } : {}),
+    ...(Object.prototype.hasOwnProperty.call(b, 'area_id') ? { area_id: b.area_id || null } : {}),
+    ...(Object.prototype.hasOwnProperty.call(b, 'tasa_id') ? { tasa_id: b.tasa_id || null } : {}),
+    ...(b.fundamento_normativo != null ? { fundamento_normativo: b.fundamento_normativo } : {}),
+    ...(b.requiere_acreditacion != null ? { requiere_acreditacion: !!b.requiere_acreditacion } : {}),
+    ...(b.estado != null ? { estado: b.estado } : {}),
+    ...(b.estado === 'aprobada' ? { aprobada_por: req.user.id, fecha_aprobacion: now } : {}),
+    ...(b.vigente_desde != null ? { vigente_desde: b.vigente_desde } : {}),
+    ...(Object.prototype.hasOwnProperty.call(b, 'vigente_hasta') ? { vigente_hasta: b.vigente_hasta || null } : {}),
+    updated_at: now,
+  };
+  try {
+    const { data: previa } = await supabase.schema('fiscal').from('exoneraciones').select('*').eq('id', id).single();
+    const { data, error } = await supabase
+      .schema('fiscal').from('exoneraciones').update(updates).eq('id', id).select().single();
+    if (error) {
+      if (fiscalTableMissing(error)) return res.status(403).json({ error: 'Módulo fiscal no configurado' });
+      throw error;
+    }
+    if (!data) return res.status(404).json({ error: 'NOT_FOUND' });
+    await logFiscalAudit(req.user.id, {
+      accion: b.estado != null ? `exoneracion_${b.estado}` : 'exoneracion_editar',
+      tabla_afectada: 'exoneraciones', registro_id: id,
+      empresa_id: data.empresa_id, area_id: data.area_id,
+      valor_anterior: previa, valor_nuevo: updates,
+    });
+    return res.json({ exoneracion: data });
+  } catch (err) {
+    console.error('[FISCAL] exoneraciones PUT error:', err.message);
+    return res.status(500).json({ error: 'SERVER_ERROR', message: err.message });
+  }
+});
+
+// GET /api/fiscal/ciudadano/exoneraciones — las propias (cualquier estado).
+app.get('/api/fiscal/ciudadano/exoneraciones', async (req, res) => {
+  const ctx = await fiscalCiudadanoAuth(req, res);
+  if (!ctx) return;
+  try {
+    const { data, error } = await supabase
+      .schema('fiscal').from('exoneraciones')
+      .select('*')
+      .eq('ciudadano_id', ctx.user.id)
+      .order('created_at', { ascending: false });
+    if (error) {
+      if (fiscalTableMissing(error)) return res.json({ exoneraciones: [] });
+      throw error;
+    }
+    return res.json({ exoneraciones: data || [] });
+  } catch (err) {
+    console.error('[FISCAL] ciudadano exoneraciones error:', err.message);
     return res.status(500).json({ error: 'SERVER_ERROR', message: err.message });
   }
 });
