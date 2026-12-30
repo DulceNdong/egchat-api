@@ -7,6 +7,8 @@ try {
 } catch(e) {}
 const express = require('express');
 const cors = require('cors');
+const helmet = require('helmet');
+const rateLimit = require('express-rate-limit');
 const jwt = require('jsonwebtoken');
 const bcrypt = require('bcryptjs');
 const { createClient } = require('@supabase/supabase-js');
@@ -26,16 +28,15 @@ if (process.env.SENTRY_DSN) {
 const app = express();
 const PORT = process.env.PORT || 5000;
 if (sentry?.Handlers?.requestHandler) app.use(sentry.Handlers.requestHandler());
-const JWT_SECRET = process.env.JWT_SECRET || 'EGchat2025!xK9mP3nQ7rL2vW8tY4uJ6hF1bN5cA0dE_prod_secret';
-const JWT_SECRET_FALLBACK = 'EGchat2025!xK9mP3nQ7rL2vW8tY4uJ6hF1bN5cA0dE_prod_secret';
-console.log('JWT_SECRET source:', process.env.JWT_SECRET ? 'environment' : 'fallback');
 
-// Verificar token con múltiples secrets para compatibilidad
+const loginLimiter = rateLimit({ windowMs: 60000, max: 5, message: { error: 'Demasiados intentos, espera 1 minuto' } });
+const registerLimiter = rateLimit({ windowMs: 3600000, max: 3, message: { error: 'Demasiados registros desde esta IP' } });
+const JWT_SECRET = process.env.JWT_SECRET;
+if (!JWT_SECRET) { console.error('FATAL: JWT_SECRET no configurado'); process.exit(1); }
+
+// Verificar token
 const verifyToken = (token) => {
-  const secrets = [JWT_SECRET, JWT_SECRET_FALLBACK].filter((s, i, arr) => arr.indexOf(s) === i);
-  for (const secret of secrets) {
-    try { return jwt.verify(token, secret); } catch {}
-  }
+  try { return jwt.verify(token, JWT_SECRET); } catch {}
   throw new Error('Token inválido o expirado');
 };
 const APP_VERSION = '2.7.2-CORS-KYC-DASHBOARD'; // fix financial+expiry+has_docs
@@ -101,21 +102,24 @@ const supabaseOk = async () => {
   return _supabaseStatus.ok;
 };
 
-const allowedOrigins = (process.env.CORS_ALLOWED_ORIGINS || 'https://egchat-app.vercel.app,https://egchat-v2.vercel.app,http://localhost:5173,http://localhost:3001,http://localhost:3000,http://127.0.0.1:3001')
+const ALLOWED_VERCEL = ['https://egchat-app.vercel.app', 'https://egchat-v2.vercel.app', 'https://kyc-dashboard.vercel.app'];
+const _envAllowed = (process.env.CORS_ALLOWED_ORIGINS || '')
   .split(',')
   .map(origin => origin.trim())
   .filter(Boolean);
+const allowedOrigins = [...ALLOWED_VERCEL, ..._envAllowed];
 
 const corsOptions = {
   origin: (origin, callback) => {
-    // Permitir sin origin (Electron file://, apps móviles, Postman)
+    // Permitir sin origin (apps móviles, Postman)
     if (!origin) return callback(null, true);
     if (allowedOrigins.includes(origin)) return callback(null, true);
-    // Permitir cualquier localhost en desarrollo
+    // En producción, rechazar localhost explícitamente
+    if (process.env.NODE_ENV === 'production' && /localhost|127\.0\.0\.1/.test(origin)) {
+      return callback(new Error('CORS policy: localhost no permitido en producción'));
+    }
+    // Permitir cualquier localhost solo fuera de producción
     if (/^http:\/\/(localhost|127\.0\.0\.1)(:\d+)?$/.test(origin)) return callback(null, true);
-    // Permitir cualquier subdominio de vercel.app (egchat-v2, egchat-app, etc.)
-    if (/^https:\/\/egchat.*\.vercel\.app$/.test(origin)) return callback(null, true);
-    if (/^https:\/\/kyc-dashboard.*\.vercel\.app$/.test(origin)) return callback(null, true);
     return callback(new Error('CORS policy: origin not allowed'));
   },
   credentials: true,
@@ -125,6 +129,7 @@ const corsOptions = {
 
 app.use(cors(corsOptions));
 app.options('*', cors(corsOptions)); // Handle preflight for all routes
+app.use(helmet({ contentSecurityPolicy: false }));
 app.use(express.json({ limit: '10mb' }));
 app.use(express.urlencoded({ limit: '10mb', extended: true }));
 app.use(createAuditLogger({ supabase }));
@@ -152,10 +157,12 @@ const auth = (req, res, next) => {
 };
 
 const authFromQuery = (req, res, next) => {
-  const tokenFromQuery = typeof req.query.token === 'string' ? req.query.token : '';
+  // Solo procesar token de query params para rutas de streaming/SSE
+  const isStreamPath = req.path.includes('/stream') || req.path.includes('/sse');
+  const tokenFromQuery = isStreamPath && typeof req.query.token === 'string' ? req.query.token : '';
   const tokenFromHeader = parseBearerToken(req.headers.authorization);
   const xAuthToken = req.headers['x-auth-token'] || '';
-  const queryT = typeof req.query._t === 'string' ? req.query._t : '';
+  const queryT = isStreamPath && typeof req.query._t === 'string' ? req.query._t : '';
   const token = tokenFromQuery || tokenFromHeader || xAuthToken || queryT;
   if (!token) return res.status(401).json({ message: 'Token requerido' });
   try {
@@ -212,6 +219,10 @@ const checkTable = async (table) => {
 
 // --- ADMIN ROUTES (inline) -------------------------------------------
 app.post('/api/admin/reset-all', async (req, res) => {
+  if (!process.env.ADMIN_RESET_KEY || process.env.ADMIN_RESET_KEY === process.env.JWT_SECRET) {
+    return res.status(503).json({ error: 'Ruta deshabilitada en este entorno' });
+  }
+  console.warn('[SEC] /api/admin/reset-all llamada:', new Date().toISOString(), 'IP:', req.ip);
   const key = req.headers['x-admin-key'] || req.body?.adminKey;
   if (!key || key !== adminResetKey) return res.status(403).json({ message: 'No autorizado' });
   const results = [];
@@ -249,45 +260,15 @@ app.post('/api/admin/users/update-version', async (req, res) => {
 app.post('/api/admin/reset-password', async (req, res) => {
   const key = req.headers['x-admin-key'] || req.body?.adminKey;
   if (!key || key !== adminResetKey) return res.status(403).json({ message: 'No autorizado' });
+  if (!req.user || req.user.role !== 'super_admin') {
+    return res.status(403).json({ error: 'Acceso denegado' });
+  }
   const { phone, newPassword } = req.body;
   if (!phone || !newPassword) return res.status(400).json({ message: 'phone y newPassword requeridos' });
   const hashed = await bcrypt.hash(newPassword, 10);
   const { data, error } = await supabase.from('users').update({ password_hash: hashed }).eq('phone', phone).select('id, phone, full_name').single();
   if (error || !data) return res.status(404).json({ message: 'Usuario no encontrado', error: error?.message });
   res.json({ message: 'Contrasena reseteada', user: data });
-});
-
-// --- EMERGENCY: listar usuarios reales de Supabase -------------------
-app.get('/api/emergency/list-users', async (req, res) => {
-  const { token } = req.query;
-  if (!token || token !== 'EG2026_RESET_TOKEN_X9K') return res.status(403).json({ message: 'No autorizado' });
-  try {
-    const { data, error } = await supabase
-      .from('users')
-      .select('id, phone, full_name, avatar_url')
-      .limit(200);
-    if (error) return res.status(500).json({ message: error.message, detail: error.details });
-    res.json({ ok: true, count: data.length, users: data });
-  } catch (e) {
-    res.status(500).json({ message: e.message });
-  }
-});
-
-// --- EMERGENCY RESET (temporal, borrar después) -----------------------
-app.post('/api/emergency/reset-pw', async (req, res) => {
-  const { token, phone, newPassword } = req.body || {};
-  if (!token || token !== 'EG2026_RESET_TOKEN_X9K') return res.status(403).json({ message: 'No autorizado' });
-  if (!phone || !newPassword) return res.status(400).json({ message: 'phone y newPassword requeridos' });
-  try {
-    const hashed = await bcrypt.hash(newPassword, 10);
-    const { data, error } = await supabase
-      .from('users').update({ password_hash: hashed }).eq('phone', phone)
-      .select('id, phone, full_name').single();
-    if (error || !data) return res.status(404).json({ message: 'Usuario no encontrado', error: error?.message });
-    res.json({ ok: true, user: data });
-  } catch (e) {
-    res.status(500).json({ message: e.message });
-  }
 });
 
 // --- ROOT -------------------------------------------------------------
@@ -304,18 +285,6 @@ app.get('/health', (req, res) => res.json({ status: 'ok', version: APP_VERSION, 
 // Test deploy version
 app.get('/api/test-deploy', (req, res) => res.json({ version: 'f407c66-TRANSFER-MSG', wallet_transfer: 'active', supabase: true, pin_system: 'active', transfer_chat_msg: 'active' }));
 
-// Helper para generar hash de contraseña (solo dev)
-app.post('/api/dev/hash-password', async (req, res) => {
-  try {
-    const { password } = req.body;
-    if (!password) return res.status(400).json({ message: 'Password requerido' });
-    const hash = await bcrypt.hash(password, 10);
-    res.json({ password, hash });
-  } catch (e) {
-    res.status(500).json({ message: e.message });
-  }
-});
-
 // Test wallet/transfer validation (sin auth)
 app.post('/api/test-wallet-validation', async (req, res) => {
   const { to, amount } = req.body;
@@ -327,21 +296,6 @@ app.post('/api/test-wallet-validation', async (req, res) => {
   }
   res.json({ validation: 'passed', to, amount });
 });
-
-app.get('/jwt-debug', (req, res) => res.json({
-  jwt_secret_source: process.env.JWT_SECRET ? 'environment' : 'fallback',
-  jwt_secret_first10: JWT_SECRET.substring(0, 10),
-  jwt_secret_length: JWT_SECRET.length,
-}));
-
-app.get('/debug', (req, res) => res.json({
-  supabase_url_env: process.env.SUPABASE_URL || 'NO ENV — fallback activo',
-  supabase_key: process.env.SUPABASE_SERVICE_KEY ? 'SET' : 'MISSING',
-  jwt_secret: process.env.JWT_SECRET ? 'SET' : 'MISSING',
-  node_env: process.env.NODE_ENV || 'not set',
-  port: PORT,
-  version: APP_VERSION
-}));
 
 app.get('/api/system/dependencies', async (_req, res) => {
   const now = Date.now();
@@ -435,7 +389,7 @@ app.get('/api/chat/stream', authFromQuery, (req, res) => {
 
 // AUTH
 // ════════════════════════════════════════════════════════════════════
-app.post('/api/auth/register', async (req, res) => {
+app.post('/api/auth/register', registerLimiter, async (req, res) => {
   try {
     const { phone, password, full_name, avatar_url } = req.body;
     if (!phone || !password || !full_name)
@@ -500,7 +454,7 @@ app.post('/api/auth/heartbeat', auth, async (req, res) => {
   }
 });
 
-app.post('/api/auth/login', async (req, res) => {
+app.post('/api/auth/login', loginLimiter, async (req, res) => {
   try {
     const { phone, password } = req.body;
     if (!phone || !password)
@@ -1332,7 +1286,6 @@ app.post('/api/auth/request-password-reset', async (req, res) => {
       console.warn('SMS no enviado (Twilio no configurado):', smsErr.message);
     }
 
-    console.log(`[RESET] Código para ${phone}: ${code}`);
     res.json({ sent: true, message: 'Código enviado' });
   } catch (e) {
     res.status(500).json({ message: e.message });
@@ -1343,12 +1296,6 @@ app.post('/api/auth/verify-code', async (req, res) => {
   try {
     const { phone, code } = req.body;
     if (!phone || !code) return res.status(400).json({ message: 'Teléfono y código requeridos' });
-
-    // BYPASS CODE para testing: 999999 siempre válido en desarrollo
-    if (String(code) === '999999') {
-      console.log(`[BYPASS] Código 999999 usado para ${phone} - modo testing`);
-      return res.json({ verified: true, bypass: true });
-    }
 
     // Buscar en verificationCodes (registro) o resetCodes (recuperación)
     const verificationEntry = global.verificationCodes?.get(phone);
@@ -2662,6 +2609,7 @@ app.get('/api/wallet/transactions', auth, async (req, res) => {
 });
 
 app.post('/api/wallet/deposit', auth, async (req, res) => {
+  return res.status(503).json({ error: 'Esta ruta está deshabilitada. Usa /api/ledger/post para operaciones de monedero.' });
   const { amount, method, reference } = req.body;
   if (!amount || amount <= 0) return res.status(400).json({ message: 'Importe invÁƒÂ¡lido' });
 
@@ -2680,6 +2628,7 @@ app.post('/api/wallet/deposit', auth, async (req, res) => {
 });
 
 app.post('/api/wallet/withdraw', auth, async (req, res) => {
+  return res.status(503).json({ error: 'Esta ruta está deshabilitada. Usa /api/ledger/post para operaciones de monedero.' });
   const { amount, method, destination } = req.body;
   const { data: wallet } = await supabase
     .from('wallets').select('balance').eq('user_id', req.user.id).single();
@@ -3352,6 +3301,7 @@ app.post('/api/wallet/hold/:id/cancel', auth, async (req, res) => {
 });
 
 app.post('/api/wallet/reverse/:txId', auth, async (req, res) => {
+  return res.status(503).json({ error: 'La reversión automática está deshabilitada. Contacta al administrador.' });
   const txId = req.params.txId;
   const { data: tx } = await supabase.from('transactions').select('*')
     .eq('id', txId).eq('user_id', req.user.id).maybeSingle();
@@ -3878,6 +3828,9 @@ app.post('/api/user/change-password', auth, async (req, res) => {
 app.post('/api/admin/reset-password', async (req, res) => {
   const key = req.headers['x-admin-key'] || req.body?.adminKey;
   if (!key || key !== adminResetKey) return res.status(403).json({ message: 'No autorizado' });
+  if (!req.user || req.user.role !== 'super_admin') {
+    return res.status(403).json({ error: 'Acceso denegado' });
+  }
   const { phone, newPassword } = req.body;
   if (!phone || !newPassword) return res.status(400).json({ message: 'phone y newPassword requeridos' });
   const hashed = await bcrypt.hash(newPassword, 10);
