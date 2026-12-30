@@ -864,7 +864,7 @@ app.put('/api/auth/profile', auth, async (req, res) => {
       .from('users')
       .update({ full_name, avatar_url })
       .eq('id', req.user.id)
-      .select('id, phone, full_name, avatar_url, role')
+      .select('id, phone, full_name, avatar_url')
       .single();
     if (error) throw error;
     res.json(user);
