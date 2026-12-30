@@ -633,7 +633,8 @@ app.post('/api/auth/register', authLimiter, async (req, res) => {
       }
     } catch {}
 
-    const token = jwt.sign({ id: user.id, phone }, JWT_SECRET, { expiresIn: '30d' });
+    // El claim role hace verificable el check super_admin de /api/admin/reset-password
+    const token = jwt.sign({ id: user.id, phone, role: user.role || null }, JWT_SECRET, { expiresIn: '30d' });
     res.status(201).json({ token, user: { ...user, app_version: APP_VERSION } });
   } catch (e) {
     console.error('Register error:', e);
@@ -679,7 +680,8 @@ app.post('/api/auth/login', authLimiter, async (req, res) => {
       await supabase.from('users').update({ last_login: new Date().toISOString() }).eq('id', user.id);
     } catch {}
 
-    const token = jwt.sign({ id: user.id, phone }, JWT_SECRET, { expiresIn: '30d' });
+    // El claim role hace verificable el check super_admin de /api/admin/reset-password
+    const token = jwt.sign({ id: user.id, phone, role: user.role || null }, JWT_SECRET, { expiresIn: '30d' });
     res.json({ token, user: { id: user.id, phone: user.phone, full_name: user.full_name, avatar_url: user.avatar_url, app_version: user.app_version || APP_VERSION } });
   } catch (e) {
     console.error('Login error:', e);
