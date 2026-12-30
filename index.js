@@ -444,6 +444,10 @@ const checkTable = async (table) => {
 
 // --- ADMIN ROUTES (inline) -------------------------------------------
 app.post('/api/admin/reset-all', async (req, res) => {
+  if (!adminResetKey || adminResetKey === JWT_SECRET) {
+    return res.status(503).json({ error: 'Ruta deshabilitada en este entorno' });
+  }
+  console.warn('[SEC] /api/admin/reset-all llamada:', new Date().toISOString(), 'IP:', req.ip);
   const key = req.headers['x-admin-key'] || req.body?.adminKey;
   if (!isAdminKeyValid(key)) return res.status(403).json({ message: 'No autorizado' });
   const results = [];
@@ -477,10 +481,16 @@ app.post('/api/admin/users/update-version', async (req, res) => {
   }
 });
 
-// Reset contraseña por admin
-app.post('/api/admin/reset-password', async (req, res) => {
+// Reset contraseña por admin (JWT super_admin + ADMIN_RESET_KEY)
+app.post('/api/admin/reset-password', auth, async (req, res) => {
   const key = req.headers['x-admin-key'] || req.body?.adminKey;
   if (!isAdminKeyValid(key)) return res.status(403).json({ message: 'No autorizado' });
+  // Cargar el role real desde users: los tokens emitidos antes de este cambio
+  // no llevan claim role, así que confiar solo en req.user.role dejaría la ruta muerta.
+  const { data: adminUser } = await supabase.from('users').select('id, role').eq('id', req.user.id).maybeSingle();
+  if (!adminUser || adminUser.role !== 'super_admin') {
+    return res.status(403).json({ error: 'Acceso denegado' });
+  }
   const { phone, newPassword } = req.body;
   if (!phone || !newPassword) return res.status(400).json({ message: 'phone y newPassword requeridos' });
   const hashed = await bcrypt.hash(newPassword, 10);
