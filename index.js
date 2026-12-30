@@ -608,7 +608,7 @@ app.post('/api/auth/register', authLimiter, async (req, res) => {
     const { data: user, error } = await supabase
       .from('users')
       .insert({ phone, full_name, password_hash: hashed, avatar_url: profileAvatar })
-      .select('id, phone, full_name, avatar_url')
+      .select('id, phone, full_name, avatar_url, role')
       .single();
 
     if (error) throw error;
