@@ -499,32 +499,9 @@ app.post('/api/admin/reset-password', auth, async (req, res) => {
   res.json({ message: 'Contrasena reseteada', user: data });
 });
 
-// --- EMERGENCY PASSWORD RESET (token de un solo uso) ------------------
-app.post('/api/emergency/reset-pw', authLimiter, async (req, res) => {
-  const expected = process.env.EMERGENCY_RESET_TOKEN;
-  if (!expected) return res.status(404).json({ message: 'No disponible' });
-  const { token, phone, newPassword } = req.body || {};
-  const tokenOk = typeof token === 'string'
-    && token.length === expected.length
-    && crypto.timingSafeEqual(Buffer.from(token), Buffer.from(expected));
-  if (!tokenOk) return res.status(403).json({ message: 'No autorizado' });
-  if (!phone || !newPassword) return res.status(400).json({ message: 'phone y newPassword requeridos' });
-  if (String(newPassword).length < 8) return res.status(400).json({ message: 'La contraseña debe tener al menos 8 caracteres' });
-  try {
-    const hashed = await bcrypt.hash(newPassword, 10);
-    const { data, error } = await supabase
-      .from('users')
-      .update({ password_hash: hashed })
-      .eq('phone', phone)
-      .select('id, phone, full_name')
-      .single();
-    if (error || !data) return res.status(404).json({ message: 'Usuario no encontrado', error: error?.message });
-    res.json({ ok: true, user: data });
-  } catch (e) {
-    res.status(500).json({ message: e.message });
-  }
-});
-
+// --- EMERGENCY PASSWORD RESET: eliminado (SEC-002) --------------------
+// La ruta /api/emergency/reset-pw se quitó: un token estático de emergencia
+// permite reasignar la contraseña de cualquier usuario sin identidad auditada.
 // --- ROOT -------------------------------------------------------------
 app.get('/', (req, res) => res.json({
   message: 'EGCHAT API funcionando!',
