@@ -15479,11 +15479,8 @@ app.post('/api/fiscal/liquidaciones', async (req, res) => {
     return res.status(500).json({ error: 'SERVER_ERROR', message: err.message });
   }
 });
-// POST /api/fiscal/liquidaciones/:id/pagar — cobra la liquidación con EGPay.
-// El dinero se mueve solo con un asiento del libro mayor (clave de
-// idempotencia FISCAL-LIQ-<id>): el importe queda obligado en SYS-SUSPENSE
-// hasta la conciliación con la administración, igual que el pago a un
-// comercio de la plataforma. Al completarse emite recibo y notifica.
+// POST /api/fiscal/liquidaciones/:id/pagar — cobra la liquidación con EGPay
+// (portal empresarial; las ciudadanas se cobran por /api/fiscal/ciudadano).
 app.post('/api/fiscal/liquidaciones/:id/pagar', async (req, res) => {
   const ctx = await fiscalAuthContext(req, res);
   if (!ctx) return;
@@ -15499,8 +15496,22 @@ app.post('/api/fiscal/liquidaciones/:id/pagar', async (req, res) => {
       if (fiscalTableMissing(error)) return res.status(403).json({ error: 'Módulo fiscal no configurado' });
       throw error;
     }
-    if (!liq || !fiscalRowVisible(ctx, liq)) return res.status(404).json({ error: 'NOT_FOUND' });
+    if (!liq || !liq.empresa_id || !fiscalRowVisible(ctx, liq)) return res.status(404).json({ error: 'NOT_FOUND' });
+    return await cobrarLiquidacionFiscal(req, res, liq);
+  } catch (err) {
+    console.error('[FISCAL] pagar POST error:', err.message);
+    return res.status(500).json({ error: 'SERVER_ERROR', message: err.message });
+  }
+});
 
+// Núcleo de cobro compartido por los portales empresarial y ciudadano.
+// El dinero se mueve solo con un asiento del libro mayor (clave de
+// idempotencia FISCAL-LIQ-<id>): el importe queda obligado en SYS-SUSPENSE
+// hasta la conciliación con la administración, igual que el pago a un
+// comercio de la plataforma. Al completarse emite recibo y notifica.
+async function cobrarLiquidacionFiscal(req, res, liq) {
+  const id = liq.id;
+  try {
     // Reintento tras un corte: si ya hay pago completado, se devuelve ese.
     const { data: pagoPrevio } = await supabase
       .schema('fiscal')
@@ -15595,7 +15606,7 @@ app.post('/api/fiscal/liquidaciones/:id/pagar', async (req, res) => {
     console.error('[FISCAL] pagar POST error:', err.message);
     return res.status(500).json({ error: 'SERVER_ERROR', message: err.message });
   }
-});
+}
 // GET /api/fiscal/pagos — pagos de las liquidaciones visibles.
 app.get('/api/fiscal/pagos', async (req, res) => {
   const ctx = await fiscalAuthContext(req, res);
@@ -16029,6 +16040,276 @@ app.put('/api/fiscal/pagos/:id/conciliar', async (req, res) => {
     return res.json({ pago: pagoUpd });
   } catch (err) {
     console.error('[FISCAL] conciliar PUT error:', err.message);
+    return res.status(500).json({ error: 'SERVER_ERROR', message: err.message });
+  }
+});
+
+// ══ PORTAL CIUDADANO ═════════════════════════════════════════════
+// Cualquier usuario autenticado puede consultar el catálogo oficial de
+// tasas (Ley de Tasas 2025), generar sus propias liquidaciones y pagarlas
+// con EGPay. No requiere rol fiscal; el aislamiento es por ciudadano_id.
+
+// Helper: auth Bearer sin exigencia de rol fiscal.
+async function fiscalCiudadanoAuth(req, res) {
+  const authH = req.headers.authorization;
+  if (!authH) { res.status(401).json({ error: 'No token' }); return null; }
+  try {
+    const user = verifyToken(authH.split(' ')[1]);
+    req.user = user;
+    return { user };
+  } catch (e) {
+    res.status(401).json({ error: 'Token inválido' }); return null;
+  }
+}
+
+// GET /api/fiscal/ciudadano/areas — las 22 áreas administrativas activas.
+app.get('/api/fiscal/ciudadano/areas', async (req, res) => {
+  const ctx = await fiscalCiudadanoAuth(req, res);
+  if (!ctx) return;
+  try {
+    const { data, error } = await supabase
+      .schema('fiscal').from('areas')
+      .select('id, numero, nombre, estado')
+      .eq('estado', 'activa')
+      .order('numero');
+    if (error) {
+      if (fiscalTableMissing(error)) return res.status(403).json({ error: 'Módulo fiscal no configurado' });
+      throw error;
+    }
+    return res.json({ areas: data || [] });
+  } catch (err) {
+    console.error('[FISCAL] ciudadano areas error:', err.message);
+    return res.status(500).json({ error: 'SERVER_ERROR', message: err.message });
+  }
+});
+
+// GET /api/fiscal/ciudadano/tasas — catálogo activo con búsqueda y paginación.
+app.get('/api/fiscal/ciudadano/tasas', async (req, res) => {
+  const ctx = await fiscalCiudadanoAuth(req, res);
+  if (!ctx) return;
+  const { area_id, q } = req.query;
+  const limit = Math.min(Math.max(parseInt(req.query.limit, 10) || 50, 1), 200);
+  const offset = Math.max(parseInt(req.query.offset, 10) || 0, 0);
+  try {
+    let query = supabase
+      .schema('fiscal').from('tasas')
+      .select('id, referencia_legal, concepto, descripcion, area_id, unidad_calculo, importe, importe_texto, moneda, fundamento_normativo, pagina_referencia, vigente_desde, vigente_hasta', { count: 'exact' })
+      .eq('activa', true)
+      .order('referencia_legal', { ascending: true })
+      .range(offset, offset + limit - 1);
+    if (area_id) query = query.eq('area_id', area_id);
+    const term = fiscalLikeValue(q);
+    if (term) query = query.ilike('concepto', `%${term}%`);
+    const { data, error, count } = await query;
+    if (error) {
+      if (fiscalTableMissing(error)) return res.status(403).json({ error: 'Módulo fiscal no configurado' });
+      throw error;
+    }
+    return res.json({ tasas: data || [], total: count || 0, limit, offset });
+  } catch (err) {
+    console.error('[FISCAL] ciudadano tasas error:', err.message);
+    return res.status(500).json({ error: 'SERVER_ERROR', message: err.message });
+  }
+});
+
+// GET /api/fiscal/ciudadano/tasas/:id — detalle de una tasa activa.
+app.get('/api/fiscal/ciudadano/tasas/:id', async (req, res) => {
+  const ctx = await fiscalCiudadanoAuth(req, res);
+  if (!ctx) return;
+  try {
+    const { data, error } = await supabase
+      .schema('fiscal').from('tasas').select('*').eq('id', req.params.id).single();
+    if (error) {
+      if (fiscalTableMissing(error)) return res.status(403).json({ error: 'Módulo fiscal no configurado' });
+      throw error;
+    }
+    if (!data || !data.activa) return res.status(404).json({ error: 'NOT_FOUND' });
+    return res.json({ tasa: data });
+  } catch (err) {
+    console.error('[FISCAL] ciudadano tasa detalle error:', err.message);
+    return res.status(500).json({ error: 'SERVER_ERROR', message: err.message });
+  }
+});
+
+// POST /api/fiscal/ciudadano/liquidaciones — el ciudadano genera su
+// liquidación a partir de una tasa de importe fijo. Los importes variables
+// (%, rangos, "Según Convenio"…) son informativos y no se cobran aquí.
+app.post('/api/fiscal/ciudadano/liquidaciones', async (req, res) => {
+  const ctx = await fiscalCiudadanoAuth(req, res);
+  if (!ctx) return;
+  const tasaId = String(req.body?.tasa_id || '');
+  if (!tasaId) return res.status(400).json({ error: 'tasa_id requerido' });
+  try {
+    const { data: tasa, error: tasaErr } = await supabase
+      .schema('fiscal').from('tasas').select('*').eq('id', tasaId).single();
+    if (tasaErr) {
+      if (fiscalTableMissing(tasaErr)) return res.status(403).json({ error: 'Módulo fiscal no configurado' });
+      throw tasaErr;
+    }
+    if (!tasa || !tasa.activa) return res.status(404).json({ error: 'NOT_FOUND' });
+    if (tasa.importe == null) {
+      return res.status(400).json({
+        error: 'TASA_IMPORTE_VARIABLE',
+        message: 'Esta tasa tiene un importe variable según la ley; se liquida en la administración correspondiente.',
+      });
+    }
+    const importe = roundAmount(Number(tasa.importe));
+    if (!(importe > 0)) {
+      return res.status(400).json({ error: 'TASA_EXENTA', message: 'Esta tasa es exenta o gratuita: no requiere pago.' });
+    }
+
+    // Idempotencia: si ya hay una liquidación pendiente de esta tasa, se reutiliza.
+    const { data: previas } = await supabase
+      .schema('fiscal').from('liquidaciones')
+      .select('*')
+      .eq('ciudadano_id', ctx.user.id).eq('tasa_id', tasaId).eq('estado', 'pendiente')
+      .order('created_at', { ascending: false })
+      .limit(1);
+    if (previas && previas.length) return res.json({ liquidacion: previas[0], ya_existente: true });
+
+    const now = new Date().toISOString();
+    const payload = {
+      empresa_id: null,
+      ciudadano_id: ctx.user.id,
+      tasa_id: tasaId,
+      area_id: tasa.area_id,
+      concepto: tasa.concepto,
+      importe,
+      moneda: tasa.moneda || 'XAF',
+      estado: 'pendiente',
+      egpay_referencia: null,
+      created_at: now,
+      updated_at: now,
+      created_by: ctx.user.id,
+    };
+    const { data, error } = await supabase
+      .schema('fiscal').from('liquidaciones').insert(payload).select().single();
+    if (error) {
+      if (fiscalTableMissing(error)) return res.status(403).json({ error: 'Módulo fiscal no configurado' });
+      throw error;
+    }
+    await logFiscalAudit(ctx.user.id, {
+      accion: 'liquidacion_crear', tabla_afectada: 'liquidaciones',
+      registro_id: data ? data.id : null, area_id: tasa.area_id,
+      valor_nuevo: payload,
+    });
+    return res.status(201).json({ liquidacion: data });
+  } catch (err) {
+    console.error('[FISCAL] ciudadano liquidaciones POST error:', err.message);
+    return res.status(500).json({ error: 'SERVER_ERROR', message: err.message });
+  }
+});
+
+// GET /api/fiscal/ciudadano/liquidaciones — solo las del propio ciudadano.
+app.get('/api/fiscal/ciudadano/liquidaciones', async (req, res) => {
+  const ctx = await fiscalCiudadanoAuth(req, res);
+  if (!ctx) return;
+  try {
+    let query = supabase
+      .schema('fiscal').from('liquidaciones')
+      .select('*')
+      .eq('ciudadano_id', ctx.user.id)
+      .order('created_at', { ascending: false });
+    if (req.query.estado) query = query.eq('estado', req.query.estado);
+    const { data, error } = await query;
+    if (error) {
+      if (fiscalTableMissing(error)) return res.status(403).json({ error: 'Módulo fiscal no configurado' });
+      throw error;
+    }
+    return res.json({ liquidaciones: data || [] });
+  } catch (err) {
+    console.error('[FISCAL] ciudadano liquidaciones GET error:', err.message);
+    return res.status(500).json({ error: 'SERVER_ERROR', message: err.message });
+  }
+});
+
+// GET /api/fiscal/ciudadano/liquidaciones/:id — detalle (solo propia).
+app.get('/api/fiscal/ciudadano/liquidaciones/:id', async (req, res) => {
+  const ctx = await fiscalCiudadanoAuth(req, res);
+  if (!ctx) return;
+  try {
+    const { data, error } = await supabase
+      .schema('fiscal').from('liquidaciones').select('*').eq('id', req.params.id).single();
+    if (error) {
+      if (fiscalTableMissing(error)) return res.status(403).json({ error: 'Módulo fiscal no configurado' });
+      throw error;
+    }
+    if (!data || data.ciudadano_id !== ctx.user.id) return res.status(404).json({ error: 'NOT_FOUND' });
+    const { data: pagos } = await supabase
+      .schema('fiscal').from('pagos')
+      .select('*')
+      .eq('liquidacion_id', data.id).eq('estado', 'completado')
+      .order('created_at', { ascending: false })
+      .limit(1);
+    return res.json({ liquidacion: data, pago: (pagos && pagos[0]) || null });
+  } catch (err) {
+    console.error('[FISCAL] ciudadano liquidacion detalle error:', err.message);
+    return res.status(500).json({ error: 'SERVER_ERROR', message: err.message });
+  }
+});
+
+// POST /api/fiscal/ciudadano/liquidaciones/:id/pagar — cobro con PIN/EGPay.
+app.post('/api/fiscal/ciudadano/liquidaciones/:id/pagar', async (req, res) => {
+  const ctx = await fiscalCiudadanoAuth(req, res);
+  if (!ctx) return;
+  try {
+    const { data: liq, error } = await supabase
+      .schema('fiscal').from('liquidaciones').select('*').eq('id', req.params.id).single();
+    if (error) {
+      if (fiscalTableMissing(error)) return res.status(403).json({ error: 'Módulo fiscal no configurado' });
+      throw error;
+    }
+    if (!liq || liq.ciudadano_id !== ctx.user.id) return res.status(404).json({ error: 'NOT_FOUND' });
+    return await cobrarLiquidacionFiscal(req, res, liq);
+  } catch (err) {
+    console.error('[FISCAL] ciudadano pagar error:', err.message);
+    return res.status(500).json({ error: 'SERVER_ERROR', message: err.message });
+  }
+});
+
+// GET /api/fiscal/ciudadano/recibos/:pagoId — recibo inmediato del pago
+// (emitido al cobrar; no espera a la conciliación con la administración).
+app.get('/api/fiscal/ciudadano/recibos/:pagoId', async (req, res) => {
+  const ctx = await fiscalCiudadanoAuth(req, res);
+  if (!ctx) return;
+  const { pagoId } = req.params;
+  try {
+    const { data: pago, error: pagoErr } = await supabase
+      .schema('fiscal').from('pagos').select('*').eq('id', pagoId).single();
+    if (pagoErr) {
+      if (fiscalTableMissing(pagoErr)) return res.status(403).json({ error: 'Módulo fiscal no configurado' });
+      throw pagoErr;
+    }
+    if (!pago) return res.status(404).json({ error: 'NOT_FOUND' });
+    const { data: liq } = await supabase
+      .schema('fiscal').from('liquidaciones').select('*').eq('id', pago.liquidacion_id).single();
+    if (!liq || liq.ciudadano_id !== ctx.user.id) return res.status(404).json({ error: 'NOT_FOUND' });
+    const { data: rec } = await supabase
+      .schema('fiscal').from('recibos').select('*').eq('pago_id', pagoId).maybeSingle();
+    let areaNombre = null;
+    if (liq.area_id) {
+      const { data: area } = await supabase
+        .schema('fiscal').from('areas').select('nombre').eq('id', liq.area_id).single();
+      if (area) areaNombre = area.nombre;
+    }
+    const datos = (rec && rec.datos_json) || {};
+    return res.json({
+      recibo: {
+        numero_recibo: (rec && rec.numero) || `REC-${pagoId.replace(/-/g, '').slice(0, 12).toUpperCase()}`,
+        pago_id: pago.id,
+        liquidacion_id: liq.id,
+        concepto: liq.concepto || datos.concepto || null,
+        importe: pago.monto,
+        moneda: pago.moneda || liq.moneda || 'XAF',
+        fecha_pago: pago.created_at,
+        estado: pago.estado,
+        area_nombre: areaNombre,
+        egpay_referencia: liq.egpay_referencia || datos.egpay_referencia || null,
+        conciliado: !!pago.conciliado,
+      },
+    });
+  } catch (err) {
+    console.error('[FISCAL] ciudadano recibo error:', err.message);
     return res.status(500).json({ error: 'SERVER_ERROR', message: err.message });
   }
 });
