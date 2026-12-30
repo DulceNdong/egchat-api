@@ -264,11 +264,12 @@ const parseBearerToken = (header) => {
 };
 
 const auth = (req, res, next) => {
-  // Intentar obtener token de múltiples fuentes
+  // Token solo de cabeceras: aceptar ?_t en cualquier ruta manda el JWT por
+  // URLs y logs (SEC-016). El token de query queda para authFromQuery y solo
+  // en rutas de streaming/SSE.
   const authHeader = parseBearerToken(req.headers.authorization);
   const xAuthToken = req.headers['x-auth-token'] || '';
-  const queryToken = typeof req.query._t === 'string' ? req.query._t : '';
-  const token = authHeader || xAuthToken || queryToken;
+  const token = authHeader || xAuthToken;
   if (!token) return res.status(401).json({ message: 'Token requerido' });
   try {
     req.user = verifyToken(token);
